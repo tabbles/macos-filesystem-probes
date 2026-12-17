@@ -38,6 +38,9 @@ jobs:
           persist-credentials: false
       - name: Run
         run: scripts/run.sh
+      - name: Census script on a synthetic folder
+        if: ${{ !cancelled() && matrix.name == 'cases-images' }}
+        run: tests/census_test.sh
       - name: Summary
         if: always()
         run: if [ -f results/summary.md ]; then tee -a "$GITHUB_STEP_SUMMARY" < results/summary.md; fi

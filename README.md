@@ -30,12 +30,30 @@ on four separate `macos-15` runners, unless it changes only Markdown. Once the w
 it can also be started by hand from the Actions page. Nothing runs anywhere but Darwin arm64. Each job keeps its
 `results/` folder as an artifact for 14 days.
 
+## Count IDs on a Mac in real use
+
+The test images are new, so their file IDs are small and dense. `scripts/census.pl` shows what a Mac
+that has been used for years looks like. It needs no Xcode, only the Perl that comes with macOS:
+
+```bash
+/usr/bin/perl scripts/census.pl                          # your home folder
+/usr/bin/perl scripts/census.pl /System/Volumes/Data     # everything you can read on the data volume
+/usr/bin/perl scripts/census.pl /                        # the system volume
+```
+
+It prints the range of the file IDs, how full pages of IDs would be, how many files have several names
+and how many have an extended attribute. It prints numbers only, never a name or a path, and writes
+nothing. Unlike the probe, it does read real folders: names and metadata, never contents. macOS may ask
+for access to some of them. If you refuse, those are counted as "without access".
+
+`tests/census_test.sh` checks it on a synthetic folder, on Linux and in CI on a Mac.
+
 ## What it touches
 
 `run.sh` creates one new temporary folder. It holds sparse APFS disk images and a plain folder for the
 cases on the Mac's own volume. Everything happens inside it, and only its images are detached. Two
 images are mounted visibly, so they appear in Finder during the run. All files, names and attribute values are synthetic. It reads no
-user folder and no other disk.
+user folder and no other disk. Only `census.pl` does, and nothing starts it but you.
 
 ## Reading the results
 
