@@ -12,3 +12,10 @@ build:
 	mkdir -p build
 
 .PHONY: test
+
+# The native probe: macOS only.
+native: build/probe
+build/probe: $(wildcard src/*.c) src/model.h src/probe.h | build
+	xcrun clang -std=gnu11 -Wall -Wextra -Wshadow -Werror -O2 -g -o $@ $(wildcard src/*.c) -framework CoreServices
+
+.PHONY: native

@@ -3,6 +3,7 @@ name: native-probe
 on:
   push:
     branches: [research/apfs-local-probe]
+    paths-ignore: ['**.md']
 
 permissions:
   contents: read
@@ -13,16 +14,30 @@ concurrency:
 
 jobs:
   apfs:
+    # Separate runners: the correctness cases never share a machine with the timings.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cases, bench]
+    name: ${{ matrix.part }}
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 30
+    env:
+      PARTS: ${{ matrix.part }}
+      TIERS: "1000"
+      REPEATS: "5"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: scripts/environment.sh
-      - run: make test
-      - name: Native syntax check
-        run: |
-          rc=0
-          for f in src/*.c; do xcrun clang -std=gnu11 -Wall -Wextra -Wshadow -Werror -fsyntax-only "$f" || rc=1; done
-          exit $rc
+      - name: Run
+        run: scripts/run.sh
+      - name: Summary
+        if: always()
+        run: if [ -f results/summary.md ]; then tee -a "$GITHUB_STEP_SUMMARY" < results/summary.md; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.part }}-${{ github.sha }}
+          path: results/
+          retention-days: 14

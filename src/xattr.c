@@ -71,10 +71,10 @@ static void states(int dir) {
            memcmp(&a.st_ctimespec, &b.st_ctimespec, sizeof a.st_ctimespec) ? "true" : "false",
            memcmp(&a.st_birthtimespec, &b.st_birthtimespec, sizeof a.st_birthtimespec) ? "true" : "false");
 
-    uint64_t l, with, without;
+    uint64_t l, with = 0, without = 0, after = 0;
     make_file(dir, "plain", "");
     must(extended(dir, "st", &l, &with) && extended(dir, "plain", &l, &without), "ext flags");
-    int removed = fremovexattr(fd, TAG_XATTR, 0); uint64_t after;
+    int removed = fremovexattr(fd, TAG_XATTR, 0);
     must(removed == 0 && extended(dir, "st", &l, &after), "remove");
     report("B.xattr.no-xattrs-flag", "observed", "\"tagged\":%s,\"never_tagged\":%s,\"after_last_removed\":%s",
            with & 2 ? "true" : "false", without & 2 ? "true" : "false", after & 2 ? "true" : "false");

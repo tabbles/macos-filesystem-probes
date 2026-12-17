@@ -1,0 +1,512 @@
+// C. FSEvents: what a live stream reports, and checkpoint, replay and reconciliation.
+#include "probe.h"
+#include <CoreServices/CoreServices.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+_Static_assert(EV_MUST_SCAN == kFSEventStreamEventFlagMustScanSubDirs, "flag");
+_Static_assert(EV_USER_DROPPED == kFSEventStreamEventFlagUserDropped, "flag");
+_Static_assert(EV_KERNEL_DROPPED == kFSEventStreamEventFlagKernelDropped, "flag");
+_Static_assert(EV_IDS_WRAPPED == kFSEventStreamEventFlagEventIdsWrapped, "flag");
+_Static_assert(EV_HISTORY_DONE == kFSEventStreamEventFlagHistoryDone, "flag");
+_Static_assert(EV_ROOT_CHANGED == kFSEventStreamEventFlagRootChanged, "flag");
+_Static_assert(EV_MOUNT == kFSEventStreamEventFlagMount, "flag");
+_Static_assert(EV_UNMOUNT == kFSEventStreamEventFlagUnmount, "flag");
+
+// --- Stream ---------------------------------------------------------------
+typedef struct { char path[512]; uint32_t flags; uint64_t id, file_id; bool live; } event;
+typedef struct {
+    FSEventStreamRef stream; dispatch_queue_t queue;
+    pthread_mutex_t lock; pthread_cond_t wake;
+    event *v; size_t n, cap;
+    bool history_done; double last_ms;
+    char prefix[PATH_MAX];
+} watcher;
+
+static void on_events(ConstFSEventStreamRef s, void *info, size_t n, void *paths,
+                      const FSEventStreamEventFlags *flags, const FSEventStreamEventId *ids) {
+    (void)s;
+    watcher *w = info;
+    pthread_mutex_lock(&w->lock);
+    for (size_t i = 0; i < n; i++) {
+        if (flags[i] & kFSEventStreamEventFlagHistoryDone) { w->history_done = true; continue; }
+        if (w->n == w->cap) {
+            w->cap = w->cap ? w->cap * 2 : 1024;
+            w->v = realloc(w->v, w->cap * sizeof *w->v);
+            must(w->v != NULL, "event buffer");
+        }
+        event *e = &w->v[w->n++];
+        *e = (event){ .flags = flags[i], .id = ids[i], .live = w->history_done };
+        CFDictionaryRef d = CFArrayGetValueAtIndex(paths, (CFIndex)i);
+        CFNumberRef file = CFDictionaryGetValue(d, kFSEventStreamEventExtendedFileIDKey);
+        if (file) CFNumberGetValue(file, kCFNumberSInt64Type, &e->file_id);
+        char full[PATH_MAX] = "";
+        CFStringRef p = CFDictionaryGetValue(d, kFSEventStreamEventExtendedDataPathKey);
+        must(p && CFStringGetFileSystemRepresentation(p, full, sizeof full), "event path");
+        size_t cut = strlen(w->prefix);
+        const char *rel = !strncmp(full, w->prefix, cut) && (full[cut] == '/' || !full[cut]) ? full + cut : full;
+        while (*rel == '/') rel++;
+        snprintf(e->path, sizeof e->path, "%s", rel);
+        size_t len = strlen(e->path);
+        if (len && e->path[len - 1] == '/') e->path[len - 1] = 0;
+    }
+    w->last_ms = now_ms();
+    pthread_cond_broadcast(&w->wake);
+    pthread_mutex_unlock(&w->lock);
+}
+// `device` watches the whole volume through the volume-aware API.
+static watcher *watch(const char *path, bool device, uint64_t since, uint32_t extra) {
+    watcher *w = calloc(1, sizeof *w);
+    must(w && realpath(path, w->prefix), "watch path");
+    pthread_mutex_init(&w->lock, NULL); pthread_cond_init(&w->wake, NULL);
+    w->history_done = since == kFSEventStreamEventIdSinceNow;
+    w->queue = dispatch_queue_create("probe.events", DISPATCH_QUEUE_SERIAL);
+    CFStringRef s = CFStringCreateWithFileSystemRepresentation(NULL, device ? "" : w->prefix);
+    must(s != NULL, "watch string");
+    CFArrayRef list = CFArrayCreate(NULL, (const void **)&s, 1, &kCFTypeArrayCallBacks);
+    FSEventStreamContext ctx = { .info = w };
+    uint32_t flags = kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagUseExtendedData |
+                     kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | extra;
+    struct stat st;
+    must(stat(path, &st) == 0, path);
+    w->stream = device ? FSEventStreamCreateRelativeToDevice(NULL, on_events, &ctx, st.st_dev, list, since, 0.05, flags)
+                       : FSEventStreamCreate(NULL, on_events, &ctx, list, since, 0.05, flags);
+    must(w->stream != NULL, "create stream");
+    FSEventStreamSetDispatchQueue(w->stream, w->queue);
+    must(FSEventStreamStart(w->stream), "start stream");
+    CFRelease(list); CFRelease(s);
+    return w;
+}
+static void unwatch(watcher *w) {
+    FSEventStreamStop(w->stream); FSEventStreamInvalidate(w->stream); FSEventStreamRelease(w->stream);
+    dispatch_sync(w->queue, ^{});
+    dispatch_release(w->queue); free(w->v); free(w);
+}
+static void nap(watcher *w, double ms) {                     // lock held
+    struct timespec rel = { 0, (long)(ms * 1e6) };
+    pthread_cond_timedwait_relative_np(&w->wake, &w->lock, &rel);
+}
+static bool await_history(watcher *w, double ms) {
+    double end = now_ms() + ms;
+    pthread_mutex_lock(&w->lock);
+    while (!w->history_done && now_ms() < end) nap(w, 50);
+    bool ok = w->history_done;
+    pthread_mutex_unlock(&w->lock);
+    return ok;
+}
+static bool await_path(watcher *w, const char *path, double ms) {
+    bool seen = false; size_t at = 0;
+    double end = now_ms() + ms;
+    pthread_mutex_lock(&w->lock);
+    while (!seen && now_ms() < end) {
+        for (; at < w->n && !seen; at++) seen = !strcmp(w->v[at].path, path);
+        if (!seen) nap(w, 50);
+    }
+    pthread_mutex_unlock(&w->lock);
+    return seen;
+}
+// Returns once nothing has arrived for `quiet` ms, or at the deadline (false).
+static bool settle(watcher *w, double quiet, double ms) {
+    double start = now_ms(), end = start + ms;
+    FSEventStreamFlushSync(w->stream);
+    pthread_mutex_lock(&w->lock);
+    bool ok = false;
+    while (!ok && now_ms() < end) {
+        double since = now_ms() - (w->last_ms > start ? w->last_ms : start);
+        if (since >= quiet) ok = true; else nap(w, 20);
+    }
+    pthread_mutex_unlock(&w->lock);
+    return ok;
+}
+// A stream is ready once it has reported a file made after it was started.
+static void await_ready(watcher *w, int top) {
+    char name[64];
+    for (int i = 0; i < 20; i++) {
+        snprintf(name, sizeof name, "ready-%d-%d", getpid(), i);
+        make_file(top, name, "");
+        if (await_path(w, name, 1000)) { settle(w, 200, 5000); return; }
+    }
+    must(false, "stream never became ready");
+}
+
+// --- Live observations ----------------------------------------------------
+static const struct { uint32_t bit; const char *name; } flag_names[] = {
+    { EV_MUST_SCAN, "MustScanSubDirs" }, { EV_USER_DROPPED, "UserDropped" }, { EV_KERNEL_DROPPED, "KernelDropped" },
+    { EV_ROOT_CHANGED, "RootChanged" },
+    { kFSEventStreamEventFlagItemCreated, "Created" }, { kFSEventStreamEventFlagItemRemoved, "Removed" },
+    { kFSEventStreamEventFlagItemInodeMetaMod, "InodeMetaMod" }, { kFSEventStreamEventFlagItemRenamed, "Renamed" },
+    { kFSEventStreamEventFlagItemModified, "Modified" }, { kFSEventStreamEventFlagItemFinderInfoMod, "FinderInfoMod" },
+    { kFSEventStreamEventFlagItemChangeOwner, "ChangeOwner" }, { kFSEventStreamEventFlagItemXattrMod, "XattrMod" },
+    { kFSEventStreamEventFlagItemIsHardlink, "IsHardlink" }, { kFSEventStreamEventFlagItemIsLastHardlink, "IsLastHardlink" },
+    { kFSEventStreamEventFlagItemCloned, "Cloned" },
+};
+static void describe(uint32_t f, char *out, size_t cap) {
+    size_t at = 0; out[0] = 0;
+    for (size_t i = 0; i < sizeof flag_names / sizeof *flag_names; i++)
+        if (f & flag_names[i].bit && at < cap)
+            at += (size_t)snprintf(out + at, cap - at, "%s%s", at ? "+" : "", flag_names[i].name);
+}
+static int op_fd(int d, const char *n) { int fd = openat(d, n, O_RDWR); must(fd >= 0, n); return fd; }
+static void op_create(int d) { make_file(d, "f", "one"); }
+static void op_write(int d) { int fd = op_fd(d, "f"); must(pwrite(fd, "two", 3, 0) == 3, "write"); close(fd); }
+static void op_chmod(int d) { must(fchmodat(d, "f", 0600, 0) == 0, "chmod"); }
+static void op_xattr(int d) { int fd = op_fd(d, "f"); must(fsetxattr(fd, TAG_XATTR, "t", 1, 0, 0) == 0, "xattr"); close(fd); }
+static void op_unxattr(int d) { int fd = op_fd(d, "f"); must(fremovexattr(fd, TAG_XATTR, 0) == 0, "rm xattr"); close(fd); }
+static void op_mmap(int d) {
+    int fd = op_fd(d, "f"); char *p = mmap(NULL, 3, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    must(p != MAP_FAILED, "mmap"); p[0] = 'M'; munmap(p, 3); close(fd);
+}
+static void op_rename(int d) { must(renameat(d, "f", d, "g") == 0, "rename"); }
+static void op_link(int d) { must(linkat(d, "g", d, "g2", 0) == 0, "link"); }
+static void op_alias_xattr(int d) { int fd = op_fd(d, "g2"); must(fsetxattr(fd, TAG_XATTR, "u", 1, 0, 0) == 0, "xattr"); close(fd); }
+static void op_unlink_alias(int d) { must(unlinkat(d, "g2", 0) == 0, "unlink"); }
+static void op_delete(int d) { must(unlinkat(d, "g", 0) == 0, "unlink"); }
+static void op_save(int d) {
+    make_file(d, "doc", "v1"); make_file(d, "doc.tmp", "v2");
+    must(renameat(d, "doc.tmp", d, "doc") == 0, "save");
+}
+static void op_dir_rename(int d) {
+    int s = open_dir(d, "sub"); make_file(s, "x", ""); make_file(s, "y", ""); close(s);
+    must(renameat(d, "sub", d, "sub2") == 0, "rename dir");
+}
+static void op_dir_chmod(int d) { must(fchmodat(d, "sub2", 0700, 0) == 0, "chmod dir"); }
+static void op_burst(int d) { char n[16]; for (int i = 0; i < 500; i++) { snprintf(n, sizeof n, "b%d", i); make_file(d, n, ""); } }
+
+void run_events(const char *root) {
+    static const struct { const char *name, *path, *other; void (*run)(int); bool required; } ops[] = {
+        { "create", "f", NULL, op_create, true }, { "write", "f", NULL, op_write, true },
+        { "chmod", "f", NULL, op_chmod, true }, { "xattr-set", "f", NULL, op_xattr, true },
+        { "xattr-remove", "f", NULL, op_unxattr, true }, { "mmap-write", "f", NULL, op_mmap, false },
+        { "rename", "f", "g", op_rename, true }, { "hardlink-create", "g2", "g", op_link, true },
+        { "xattr-through-alias", "g2", "g", op_alias_xattr, false }, { "hardlink-unlink", "g2", "g", op_unlink_alias, true },
+        { "delete", "g", NULL, op_delete, true }, { "save-by-rename", "doc", "doc.tmp", op_save, true },
+        { "directory-rename", "sub", "sub2", op_dir_rename, true }, { "directory-chmod", "sub2", NULL, op_dir_chmod, true },
+        { "burst-500", "b0", "b499", op_burst, true },
+    };
+    int top = open(root, O_RDONLY | O_DIRECTORY);
+    must(top >= 0, root);
+    watcher *w = watch(root, false, kFSEventStreamEventIdSinceNow, 0);
+    await_ready(w, top);
+    for (int round = 0; round < 3; round++) {
+        char dname[16]; snprintf(dname, sizeof dname, "ev%d", round);
+        int dir = open_dir(top, dname);
+        settle(w, 300, 5000);
+        for (size_t i = 0; i < sizeof ops / sizeof *ops; i++) {
+            size_t from = w->n;                               // quiet: the callback is idle
+            ops[i].run(dir);
+            char want[64], alt[64], list[1500] = "", names[200];
+            snprintf(want, sizeof want, "%s/%s", dname, ops[i].path);
+            snprintf(alt, sizeof alt, "%s/%s", dname, ops[i].other ? ops[i].other : "-");
+            // Every event has its own flush and quiet period; a deadline bounds the wait.
+            bool quiet = settle(w, ops[i].required ? 300 : 1000, 5000);
+            pthread_mutex_lock(&w->lock);
+            bool hit = false, hit_other = false, increasing = true, with_id = true; size_t at = 0, count = w->n - from;
+            for (size_t k = from; k < w->n; k++) {
+                const event *e = &w->v[k];
+                hit |= !strcmp(e->path, want); hit_other |= !strcmp(e->path, alt);
+                increasing &= k == from || e->id > w->v[k - 1].id; with_id &= e->file_id != 0;
+                describe(e->flags, names, sizeof names);
+                if (k - from < 6 && at < sizeof list)
+                    at += (size_t)snprintf(list + at, sizeof list - at, "%s\"%s: %s\"", at ? "," : "", e->path, names);
+            }
+            pthread_mutex_unlock(&w->lock);
+#define DETAIL "\"op\":\"%s\",\"round\":%d,\"events\":%zu,\"names_path\":%s,\"names_other_path\":%s,\"ids_increase\":%s,\"file_ids\":%s,\"settled\":%s,\"first\":[%s]", \
+               ops[i].name, round, count, hit ? "true" : "false", hit_other ? "true" : "false", increasing ? "true" : "false", \
+               with_id && count ? "true" : "false", quiet ? "true" : "false", list
+            if (ops[i].required) check(hit || hit_other, "C.events.live", DETAIL);
+            else report("C.events.live", "observed", DETAIL);
+        }
+        close(dir);
+    }
+    unwatch(w);
+
+    char sub[PATH_MAX]; snprintf(sub, sizeof sub, "%s/watched-root", root);
+    int wr = open_dir(top, "watched-root");
+    w = watch(sub, false, kFSEventStreamEventIdSinceNow, kFSEventStreamCreateFlagWatchRoot);
+    await_ready(w, wr);
+    must(renameat(top, "watched-root", top, "moved-root") == 0, "move root");
+    bool changed = false;
+    for (double end = now_ms() + 5000; !changed && now_ms() < end;) {
+        pthread_mutex_lock(&w->lock); nap(w, 50);
+        for (size_t i = 0; i < w->n; i++) changed |= (w->v[i].flags & EV_ROOT_CHANGED) != 0;
+        pthread_mutex_unlock(&w->lock);
+    }
+    check(changed, "C.events.root-changed", "\"flag_seen\":%s,\"scope\":\"full\"", changed ? "true" : "false");
+    unwatch(w); close(wr); close(top);
+}
+
+// --- Inventory ------------------------------------------------------------
+typedef struct {
+    char path[160];
+    uint64_t id, size, tag; uint32_t mode, links;
+    struct timespec birth, mtime, ctime; bool blind;
+} item;
+typedef struct { item *v; size_t n, cap; } inventory;
+typedef struct { long entries, dirs; } work;
+
+static void full_path(char *out, const char *root, const char *rel) { snprintf(out, PATH_MAX, "%s/%s", root, rel); }
+static bool fill(const char *root, const char *rel, item *it, work *w) {
+    char p[PATH_MAX]; struct stat st;
+    full_path(p, root, rel);
+    w->entries++;
+    if (lstat(p, &st) != 0) return false;
+    memset(it, 0, sizeof *it);
+    must(strlen(rel) < sizeof it->path, "path length");
+    snprintf(it->path, sizeof it->path, "%s", rel);
+    it->id = st.st_ino; it->size = (uint64_t)st.st_size; it->mode = st.st_mode; it->links = st.st_nlink;
+    it->birth = st.st_birthtimespec; it->mtime = st.st_mtimespec; it->ctime = st.st_ctimespec;
+    if (S_ISREG(st.st_mode)) {
+        uint8_t buf[256]; ssize_t n = getxattr(p, TAG_XATTR, buf, sizeof buf, 0, XATTR_NOFOLLOW);
+        it->tag = n >= 0 ? hash_bytes(99, buf, (size_t)n) : errno == ENOATTR ? 0 : 1;
+    } else if (S_ISDIR(st.st_mode)) {
+        int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        it->blind = fd < 0; if (fd >= 0) close(fd);
+    }
+    return true;
+}
+static int by_path(const void *a, const void *b) { return strcmp(((const item *)a)->path, ((const item *)b)->path); }
+static void append(inventory *v, const item *it) {
+    if (v->n == v->cap) { v->cap = v->cap ? v->cap * 2 : 4096; v->v = realloc(v->v, v->cap * sizeof *v->v); must(v->v != NULL, "inventory"); }
+    v->v[v->n++] = *it;
+}
+static void scan_into(const char *root, const char *rel, inventory *v, work *w) {  // rel and everything below
+    item it;
+    if (!fill(root, rel, &it, w)) return;
+    append(v, &it);
+    if (!S_ISDIR(it.mode) || it.blind) return;
+    char p[PATH_MAX], sub[300]; full_path(p, root, rel);
+    DIR *d = opendir(p);
+    if (!d) return;
+    w->dirs++;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        snprintf(sub, sizeof sub, "%s/%s", rel, e->d_name);
+        scan_into(root, sub, v, w);
+    }
+    closedir(d);
+}
+static void sort(inventory *v) { if (v->n) qsort(v->v, v->n, sizeof *v->v, by_path); }
+static item *find(inventory *v, const char *path) {
+    item key; snprintf(key.path, sizeof key.path, "%s", path);
+    return v->n ? bsearch(&key, v->v, v->n, sizeof *v->v, by_path) : NULL;
+}
+static void drop(inventory *v, const char *path, bool itself) {
+    size_t len = strlen(path), k = 0;
+    for (size_t i = 0; i < v->n; i++) {
+        const char *q = v->v[i].path;
+        bool below = !strncmp(q, path, len) && q[len] == '/', same = !strcmp(q, path);
+        if (!(below || (same && itself))) { if (k != i) v->v[k] = v->v[i]; k++; }
+    }
+    v->n = k;
+}
+static long differences(const inventory *a, const inventory *b, char *first, size_t cap) {
+    long d = 0; size_t i = 0, j = 0; first[0] = 0;
+    while (i < a->n || j < b->n) {
+        int c = i == a->n ? 1 : j == b->n ? -1 : strcmp(a->v[i].path, b->v[j].path);
+        const item *x = c <= 0 ? &a->v[i] : &b->v[j];
+        bool differ = c != 0;
+        if (!c) {
+            const item *y = &b->v[j];
+            differ = x->id != y->id || x->size != y->size || x->tag != y->tag || x->mode != y->mode || x->links != y->links ||
+                     x->blind != y->blind || memcmp(&x->birth, &y->birth, sizeof x->birth) ||
+                     memcmp(&x->mtime, &y->mtime, sizeof x->mtime) || memcmp(&x->ctime, &y->ctime, sizeof x->ctime);
+        }
+        if (differ && !d++) snprintf(first, cap, "%s %s", c < 0 ? "extra" : c > 0 ? "missing" : "stale", x->path);
+        i += c <= 0; j += c >= 0;
+    }
+    return d;
+}
+
+// --- Reconciliation: events name places to look, never what happened there.
+static void refresh(const char *root, inventory *v, const char *path, bool deep, bool aliases, work *w) {
+    item now = {0}, old = {0}; item *was = find(v, path);
+    bool had = was != NULL, there = fill(root, path, &now, w);
+    if (had) old = *was;
+    if (!there) {
+        if (had) drop(v, path, true);
+    } else {
+        bool same_dir = had && S_ISDIR(old.mode) && S_ISDIR(now.mode) && old.id == now.id &&
+                        !memcmp(&old.birth, &now.birth, sizeof old.birth) && old.mode == now.mode && old.blind == now.blind;
+        if (S_ISDIR(now.mode) && (deep || !same_dir)) {
+            drop(v, path, true); scan_into(root, path, v, w); sort(v);
+        } else if (had) {
+            if (S_ISDIR(old.mode) && !same_dir) drop(v, path, false);
+            *find(v, path) = now;
+        } else { append(v, &now); sort(v); }
+    }
+    if (!aliases) return;
+    // One object can have several entries, and an event names only one of them.
+    uint64_t ids[2] = { had && old.links > 1 && !S_ISDIR(old.mode) ? old.id : 0, there && now.links > 1 && !S_ISDIR(now.mode) ? now.id : 0 };
+    for (size_t i = 0; i < v->n; i++) {
+        if (!strcmp(v->v[i].path, path) || !v->v[i].id || (v->v[i].id != ids[0] && v->v[i].id != ids[1])) continue;
+        item other; char p[160]; memcpy(p, v->v[i].path, sizeof p);
+        if (fill(root, p, &other, w)) v->v[i] = other;
+        else { memmove(&v->v[i], &v->v[i + 1], (v->n - i - 1) * sizeof *v->v); v->n--; i--; }
+    }
+}
+typedef struct { char path[512]; rc_scope scope; } target;
+static int by_target(const void *a, const void *b) {
+    int c = strcmp(((const target *)a)->path, ((const target *)b)->path);
+    return c ? c : (int)((const target *)b)->scope - (int)((const target *)a)->scope;
+}
+static bool in_tree(const char *p) { return !strncmp(p, "tree", 4) && (p[4] == '/' || !p[4]); }
+static size_t targets_of(const watcher *w, target **out, rc_scope *widest, uint32_t *flags) {
+    target *t = malloc((w->n * 2 + 1) * sizeof *t); size_t n = 0, k = 0;
+    must(t != NULL, "targets"); *widest = SCOPE_NONE; *flags = 0;
+    for (size_t i = 0; i < w->n; i++) {
+        const event *e = &w->v[i];
+        rc_scope s = rc_event(e->flags, !e->path[0]);
+        if (!in_tree(e->path) && s == SCOPE_PATH) continue;
+        if (s > *widest) *widest = s;
+        *flags |= e->flags & 0xff;
+        if (!in_tree(e->path)) continue;
+        snprintf(t[n].path, sizeof t[n].path, "%s", e->path); t[n++].scope = s;
+        char *slash = strrchr(e->path, '/');                  // the parent's own metadata
+        if (slash) { snprintf(t[n].path, sizeof t[n].path, "%.*s", (int)(slash - e->path), e->path); t[n++].scope = SCOPE_PATH; }
+    }
+    qsort(t, n, sizeof *t, by_target);
+    for (size_t i = 0; i < n; i++) if (!k || strcmp(t[k - 1].path, t[i].path)) t[k++] = t[i];
+    *out = t;
+    return k;
+}
+
+// --- Checkpoint -----------------------------------------------------------
+typedef struct { uuid_t volume; bool has_history; CFUUIDBytes history; uint64_t before, after; uint64_t count; } header;
+static bool history_uuid(const char *root, CFUUIDBytes *out) {
+    struct stat st; must(stat(root, &st) == 0, root);
+    CFUUIDRef u = FSEventsCopyUUIDForDevice(st.st_dev);
+    if (!u) return false;
+    *out = CFUUIDGetUUIDBytes(u); CFRelease(u);
+    return true;
+}
+void run_fixture(const char *root) {
+    int top = open(root, O_RDONLY | O_DIRECTORY); must(top >= 0, root);
+    int tree = open_dir(top, "tree"); char n[32];
+    for (int d = 0; d < 20; d++) {
+        snprintf(n, sizeof n, "d%02d", d); int dir = open_dir(tree, n);
+        for (int f = 0; f < 50; f++) {
+            snprintf(n, sizeof n, "f%02d", f); make_file(dir, n, "fixture");
+            if (f % 10 == 0) { int fd = op_fd(dir, n); must(fsetxattr(fd, TAG_XATTR, "seed", 4, 0, 0) == 0, "tag"); close(fd); }
+        }
+        int deep = open_dir(dir, "deep"); make_file(deep, "leaf", "x"); close(deep); close(dir);
+    }
+    must(linkat(tree, "d08/f00", tree, "d09/alias", 0) == 0 && linkat(tree, "d10/f00", tree, "d11/alias", 0) == 0, "link");
+    watcher *w = watch(root, false, kFSEventStreamEventIdSinceNow, 0);
+    await_ready(w, top); unwatch(w);
+    close(tree); close(top);
+}
+void run_checkpoint(const char *root, const char *state, bool race) {
+    int top = open(root, O_RDONLY | O_DIRECTORY); must(top >= 0, root);
+    header h = {0}; work wk = {0}; inventory v = {0};
+    volume_uuid(root, h.volume); h.has_history = history_uuid(root, &h.history);
+    watcher *w = race ? watch(root, false, kFSEventStreamEventIdSinceNow, 0) : NULL;
+    if (w) await_ready(w, top);
+    h.before = FSEventsGetCurrentEventId();
+    scan_into(root, "tree", &v, &wk); sort(&v);
+    if (w) {                                                  // change places already scanned
+        int d = openat(top, "tree/d15", O_RDONLY | O_DIRECTORY); must(d >= 0, "d15");
+        char during[32]; snprintf(during, sizeof during, "during-%d", getpid());
+        make_file(d, during, "new"); int fd = op_fd(d, "f02");
+        must(fsetxattr(fd, TAG_XATTR, during, strlen(during), 0, 0) == 0, "tag"); close(fd);
+        char seen[64]; snprintf(seen, sizeof seen, "tree/d15/%s", during);
+        must(await_path(w, seen, 10000) && await_path(w, "tree/d15/f02", 10000), "race events");
+        settle(w, 500, 5000); close(d); unwatch(w);
+    }
+    h.after = FSEventsGetCurrentEventId(); h.count = v.n;
+    FILE *f = fopen(state, "wb");
+    must(f && fwrite(&h, sizeof h, 1, f) == 1 && fwrite(v.v, sizeof *v.v, v.n, f) == v.n && fclose(f) == 0, state);
+    free(v.v); close(top);
+}
+static void put_tag(int tree, const char *p, const char *t) { int fd = op_fd(tree, p); must(fsetxattr(fd, TAG_XATTR, t, strlen(t), 0, 0) == 0, p); close(fd); }
+void run_mutate(const char *root, const char *g) {
+    char p[PATH_MAX], n[64]; snprintf(p, sizeof p, "%s/tree", root);
+    int t = open(p, O_RDONLY | O_DIRECTORY); must(t >= 0, p);
+#define OK(x) must((x) == 0, #x)
+    if (!strcmp(g, "none")) {
+    } else if (!strcmp(g, "ordinary")) {
+        int fd = op_fd(t, "d00/f00"); must(pwrite(fd, "longer than before", 18, 0) == 18, "write"); close(fd);
+        make_file(t, "d00/new", "n"); OK(unlinkat(t, "d00/f01", 0)); put_tag(t, "d00/f02", "only-xattr");
+        OK(fchmodat(t, "d00/f03", 0600, 0)); int s = open_dir(t, "d01/sub"); make_file(s, "in", "i"); close(s);
+    } else if (!strcmp(g, "rename")) {
+        OK(renameat(t, "d03/f05", t, "d03/renamed")); OK(renameat(t, "d03/f06", t, "d07/moved"));
+        OK(renameat(t, "d02", t, "d02-renamed")); OK(renameat(t, "d03/f07", t, "d03/f08")); OK(renameat(t, "d03/f09", t, "d03/F09"));
+    } else if (!strcmp(g, "parent")) {
+        OK(renameat(t, "d04", t, "d04-old")); int s = open_dir(t, "d04"); make_file(s, "f00", "other object"); close(s);
+        int d = open_dir(t, "d05");
+        for (int i = 0; i < 50; i++) { snprintf(n, sizeof n, "f%02d", i); OK(unlinkat(d, n, 0)); }
+        OK(unlinkat(d, "deep/leaf", 0)); OK(unlinkat(d, "deep", AT_REMOVEDIR)); close(d);
+        OK(unlinkat(t, "d05", AT_REMOVEDIR)); make_file(t, "d05", "now a file");
+    } else if (!strcmp(g, "hardlink")) {
+        OK(linkat(t, "d06/f00", t, "d07/second", 0)); put_tag(t, "d09/alias", "through-alias"); OK(unlinkat(t, "d11/alias", 0));
+    } else if (!strcmp(g, "burst")) {
+        for (int i = 0; i < 5000; i++) { snprintf(n, sizeof n, "d12/burst%04d", i); make_file(t, n, ""); }
+        for (int i = 0; i < 5000; i += 2) { snprintf(n, sizeof n, "d12/burst%04d", i); OK(unlinkat(t, n, 0)); }
+    } else if (!strcmp(g, "remount")) { put_tag(t, "d16/f01", "before-detach"); make_file(t, "d16/before-detach", "");
+    } else if (!strcmp(g, "reattached")) { put_tag(t, "d17/f01", "after-attach"); make_file(t, "d17/after-attach", "");
+    } else if (!strcmp(g, "revoke")) OK(fchmodat(t, "d13", 0, 0));
+    else if (!strcmp(g, "restore")) OK(fchmodat(t, "d13", 0755, 0));
+    else if (!strcmp(g, "mmap")) {
+        int fd = op_fd(t, "d14/f00"); char *m = mmap(NULL, 7, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        must(m != MAP_FAILED, "mmap"); m[0] = 'M'; munmap(m, 7); close(fd);
+    } else must(false, "unknown mutation group");
+    close(t);
+}
+
+void run_replay(const char *root, const char *state, const char *group, bool late) {
+    static const char *const scopes[] = { "none", "path", "subtree", "full" };
+    header h; inventory base = {0}, plain = {0}, fresh = {0};
+    FILE *f = fopen(state, "rb"); must(f && fread(&h, sizeof h, 1, f) == 1, state);
+    base.n = base.cap = h.count; base.v = malloc(h.count * sizeof *base.v);
+    must(base.v && fread(base.v, sizeof *base.v, h.count, f) == h.count, state); fclose(f);
+    double t0 = now_ms();
+    uuid_t vol; CFUUIDBytes hist = {0}; volume_uuid(root, vol); bool has = history_uuid(root, &hist);
+    rc_checkpoint cp = { true, !uuid_compare(vol, h.volume), has && h.has_history, has && !memcmp(&hist, &h.history, sizeof hist),
+                         late ? h.after : h.before, FSEventsGetCurrentEventId() };
+    rc_scope admit = rc_admit(&cp), widest = SCOPE_NONE; bool done = false; uint32_t flags = 0;
+    size_t events = 0, live = 0, places = 0; work inc = {0}, all = {0}; double replay_ms = 0, recover_ms;
+    target *t = NULL; char first[220], first_plain[220]; long without_aliases = -1;
+    if (admit == SCOPE_NONE) {
+        watcher *w = watch(root, true, cp.saved_cursor, 0);
+        done = await_history(w, 20000); replay_ms = now_ms() - t0;
+        settle(w, 300, 10000);                               // late live events belong to the gap too
+        events = w->n;
+        for (size_t i = 0; i < w->n; i++) live += w->v[i].live;
+        places = targets_of(w, &t, &widest, &flags); widest = rc_finish(widest, done); unwatch(w);
+    } else widest = SCOPE_FULL;
+    double t1 = now_ms();
+    if (widest == SCOPE_FULL) { base.n = 0; scan_into(root, "tree", &base, &inc); sort(&base); }
+    else {
+        plain.v = malloc(base.n * sizeof *plain.v); must(plain.v != NULL, "copy");
+        plain.n = plain.cap = base.n; memcpy(plain.v, base.v, base.n * sizeof *plain.v);
+        t1 = now_ms();
+        for (size_t i = 0; i < places; i++) refresh(root, &base, t[i].path, t[i].scope == SCOPE_SUBTREE, true, &inc);
+    }
+    recover_ms = now_ms() - t1; double t2 = now_ms();
+    scan_into(root, "tree", &fresh, &all); sort(&fresh); double scan_ms = now_ms() - t2;
+    long diff = differences(&base, &fresh, first, sizeof first);
+    if (plain.v) {
+        work ignore = {0};
+        for (size_t i = 0; i < places; i++) refresh(root, &plain, t[i].path, t[i].scope == SCOPE_SUBTREE, false, &ignore);
+        without_aliases = differences(&plain, &fresh, first_plain, sizeof first_plain);
+    }
+    bool replaced = !strcmp(group, "replaced"), soft = late || !strcmp(group, "mmap");
+    const char *id = replaced ? "C.replay.volume-replaced" : late ? "C.replay.negative-late-cursor" : "C.replay.recover";
+#define REPLAY "\"group\":\"%s\",\"history_uuid\":%s,\"admitted\":%s,\"history_done\":%s,\"events\":%zu,\"after_history_done\":%zu,\"drop_flags\":%u," \
+    "\"places\":%zu,\"scope\":\"%s\",\"entries_read\":%ld,\"dirs_read\":%ld,\"replay_ms\":%.1f,\"reconcile_ms\":%.2f,\"full_entries\":%ld,\"full_dirs\":%ld," \
+    "\"full_ms\":%.2f,\"differences\":%ld,\"first_difference\":\"%s\",\"differences_without_alias_lookup\":%ld", \
+    group, has ? "true" : "false", admit == SCOPE_NONE ? "true" : "false", done ? "true" : "false", events, live, flags, places, scopes[widest], \
+    inc.entries, inc.dirs, replay_ms, recover_ms, all.entries, all.dirs, scan_ms, diff, first, without_aliases
+    if (soft) report(id, "observed", REPLAY);
+    else check(diff == 0 && (!replaced || admit == SCOPE_FULL), id, REPLAY);
+    free(t); free(base.v); free(plain.v); free(fresh.v);
+}
