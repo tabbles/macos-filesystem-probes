@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -23,6 +24,8 @@ _Static_assert(EV_ROOT_CHANGED == kFSEventStreamEventFlagRootChanged, "flag");
 _Static_assert(EV_MOUNT == kFSEventStreamEventFlagMount, "flag");
 _Static_assert(EV_UNMOUNT == kFSEventStreamEventFlagUnmount, "flag");
 
+#define DIRECTORY_LEVEL 0x80000000u                          // ours: leave out FileEvents
+
 // --- Stream ---------------------------------------------------------------
 typedef struct { char path[512]; uint32_t flags; uint64_t id, file_id; bool live; } event;
 typedef struct {
@@ -30,7 +33,7 @@ typedef struct {
     pthread_mutex_t lock; pthread_cond_t wake;
     event *v; size_t n, cap;
     bool history_done; double last_ms;
-    char prefix[PATH_MAX];
+    char prefix[3][PATH_MAX];                               // real path, path without firmlinks, path on the device
 } watcher;
 
 static void on_events(ConstFSEventStreamRef s, void *info, size_t n, void *paths,
@@ -53,8 +56,11 @@ static void on_events(ConstFSEventStreamRef s, void *info, size_t n, void *paths
         char full[PATH_MAX] = "";
         CFStringRef p = CFDictionaryGetValue(d, kFSEventStreamEventExtendedDataPathKey);
         must(p && CFStringGetFileSystemRepresentation(p, full, sizeof full), "event path");
-        size_t cut = strlen(w->prefix);
-        const char *rel = !strncmp(full, w->prefix, cut) && (full[cut] == '/' || !full[cut]) ? full + cut : full;
+        const char *rel = full;
+        for (int k = 0; k < 3 && rel == full; k++) {
+            size_t cut = strlen(w->prefix[k]);
+            if (cut && !strncmp(full, w->prefix[k], cut) && (full[cut] == '/' || !full[cut])) rel = full + cut;
+        }
         while (*rel == '/') rel++;
         snprintf(e->path, sizeof e->path, "%s", rel);
         size_t len = strlen(e->path);
@@ -64,19 +70,33 @@ static void on_events(ConstFSEventStreamRef s, void *info, size_t n, void *paths
     pthread_cond_broadcast(&w->wake);
     pthread_mutex_unlock(&w->lock);
 }
-// `device` watches the whole volume through the volume-aware API.
+static void plain_path(const char *path, char *out) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    must(fd >= 0 && fcntl(fd, F_GETPATH_NOFIRMLINK, out) == 0, path);
+    close(fd);
+}
+// `device` uses the volume-aware API, which takes a path relative to the volume root.
 static watcher *watch(const char *path, bool device, uint64_t since, uint32_t extra) {
     watcher *w = calloc(1, sizeof *w);
-    must(w && realpath(path, w->prefix), "watch path");
+    must(w && realpath(path, w->prefix[0]), "watch path");
+    struct statfs fs; char mount[PATH_MAX];
+    must(statfs(path, &fs) == 0, "statfs");
+    plain_path(path, w->prefix[1]); plain_path(fs.f_mntonname, mount);
+    size_t cut = strlen(mount);
+    must(!strncmp(w->prefix[1], mount, cut), "path on volume");
+    const char *below = w->prefix[1] + cut;
+    while (*below == '/') below++;
+    memmove(w->prefix[2], below, strlen(below) + 1);
     pthread_mutex_init(&w->lock, NULL); pthread_cond_init(&w->wake, NULL);
     w->history_done = since == kFSEventStreamEventIdSinceNow;
     w->queue = dispatch_queue_create("probe.events", DISPATCH_QUEUE_SERIAL);
-    CFStringRef s = CFStringCreateWithFileSystemRepresentation(NULL, device ? "" : w->prefix);
+    CFStringRef s = CFStringCreateWithFileSystemRepresentation(NULL, device ? w->prefix[2] : w->prefix[0]);
     must(s != NULL, "watch string");
     CFArrayRef list = CFArrayCreate(NULL, (const void **)&s, 1, &kCFTypeArrayCallBacks);
     FSEventStreamContext ctx = { .info = w };
     uint32_t flags = kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagUseExtendedData |
-                     kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | extra;
+                     kFSEventStreamCreateFlagNoDefer | extra;
+    if (extra & DIRECTORY_LEVEL) flags &= ~(uint32_t)DIRECTORY_LEVEL; else flags |= kFSEventStreamCreateFlagFileEvents;
     struct stat st;
     must(stat(path, &st) == 0, path);
     w->stream = device ? FSEventStreamCreateRelativeToDevice(NULL, on_events, &ctx, st.st_dev, list, since, 0.05, flags)
@@ -171,6 +191,8 @@ static void op_link(int d) { must(linkat(d, "g", d, "g2", 0) == 0, "link"); }
 static void op_alias_xattr(int d) { int fd = op_fd(d, "g2"); must(fsetxattr(fd, TAG_XATTR, "u", 1, 0, 0) == 0, "xattr"); close(fd); }
 static void op_unlink_alias(int d) { must(unlinkat(d, "g2", 0) == 0, "unlink"); }
 static void op_delete(int d) { must(unlinkat(d, "g", 0) == 0, "unlink"); }
+static void op_second(int d) { make_file(d, "plain", "p"); }
+static void op_delete_second(int d) { must(unlinkat(d, "plain", 0) == 0, "unlink"); }
 static void op_save(int d) {
     make_file(d, "doc", "v1"); make_file(d, "doc.tmp", "v2");
     must(renameat(d, "doc.tmp", d, "doc") == 0, "save");
@@ -182,6 +204,39 @@ static void op_dir_rename(int d) {
 static void op_dir_chmod(int d) { must(fchmodat(d, "sub2", 0700, 0) == 0, "chmod dir"); }
 static void op_burst(int d) { char n[16]; for (int i = 0; i < 500; i++) { snprintf(n, sizeof n, "b%d", i); make_file(d, n, ""); } }
 
+// Which streams notice the deletion of a file's last name, after it had two?
+static size_t since(watcher *w, size_t from, const char *path) {
+    size_t n = 0;
+    pthread_mutex_lock(&w->lock);
+    for (size_t i = from; i < w->n; i++) n += !strcmp(w->v[i].path, path);
+    pthread_mutex_unlock(&w->lock);
+    return n;
+}
+static void last_link(const char *root, int top) {
+    static const char *const how[] = { "second-name-first", "original-name-first", "new-stream-before-delete", "never-linked" };
+    for (int variant = 0; variant < 4; variant++) for (int round = 0; round < 3; round++) {
+        char dname[32], last[64]; snprintf(dname, sizeof dname, "last%d-%d", variant, round);
+        int d = open_dir(top, dname);
+        watcher *files = watch(root, false, kFSEventStreamEventIdSinceNow, 0);
+        watcher *dirs = watch(root, false, kFSEventStreamEventIdSinceNow, DIRECTORY_LEVEL);
+        await_ready(files, top);
+        const char *keep = variant == 1 ? "k2" : "k", *drop_first = variant == 1 ? "k" : "k2";
+        make_file(d, "k", "x");
+        if (variant < 3) must(linkat(d, "k", d, "k2", 0) == 0, "link");
+        settle(files, 300, 5000);
+        if (variant < 3) { must(unlinkat(d, drop_first, 0) == 0, "unlink"); settle(files, 300, 5000); }
+        if (variant == 2) { unwatch(files); files = watch(root, false, kFSEventStreamEventIdSinceNow, 0); await_ready(files, top); }
+        settle(dirs, 300, 5000);
+        size_t f0 = files->n, d0 = dirs->n;
+        snprintf(last, sizeof last, "%s/%s", dname, keep);
+        must(unlinkat(d, keep, 0) == 0, "unlink last");
+        await_path(files, "never", 2000); settle(files, 300, 5000); settle(dirs, 300, 5000);
+        report("C.events.last-link", "observed", "\"sequence\":\"%s\",\"round\":%d,\"file_stream_names_file\":%zu,\"file_stream_names_parent\":%zu,\"directory_stream_names_parent\":%zu",
+               how[variant], round, since(files, f0, last), since(files, f0, dname), since(dirs, d0, dname));
+        unwatch(files); unwatch(dirs); close(d);
+    }
+}
+
 void run_events(const char *root) {
     static const struct { const char *name, *path, *other; void (*run)(int); bool required; } ops[] = {
         { "create", "f", NULL, op_create, true }, { "write", "f", NULL, op_write, true },
@@ -189,7 +244,8 @@ void run_events(const char *root) {
         { "xattr-remove", "f", NULL, op_unxattr, true }, { "mmap-write", "f", NULL, op_mmap, false },
         { "rename", "f", "g", op_rename, true }, { "hardlink-create", "g2", "g", op_link, true },
         { "xattr-through-alias", "g2", "g", op_alias_xattr, false }, { "hardlink-unlink", "g2", "g", op_unlink_alias, true },
-        { "delete", "g", NULL, op_delete, true }, { "save-by-rename", "doc", "doc.tmp", op_save, true },
+        { "delete-former-hardlink", "g", NULL, op_delete, false }, { "create-second", "plain", NULL, op_second, true },
+        { "delete", "plain", NULL, op_delete_second, true }, { "save-by-rename", "doc", "doc.tmp", op_save, true },
         { "directory-rename", "sub", "sub2", op_dir_rename, true }, { "directory-chmod", "sub2", NULL, op_dir_chmod, true },
         { "burst-500", "b0", "b499", op_burst, true },
     };
@@ -230,6 +286,7 @@ void run_events(const char *root) {
     }
     unwatch(w);
 
+    last_link(root, top);
     char sub[PATH_MAX]; snprintf(sub, sizeof sub, "%s/watched-root", root);
     int wr = open_dir(top, "watched-root");
     w = watch(sub, false, kFSEventStreamEventIdSinceNow, kFSEventStreamCreateFlagWatchRoot);
@@ -403,6 +460,11 @@ void run_fixture(const char *root) {
     must(linkat(tree, "d08/f00", tree, "d09/alias", 0) == 0 && linkat(tree, "d10/f00", tree, "d11/alias", 0) == 0, "link");
     watcher *w = watch(root, false, kFSEventStreamEventIdSinceNow, 0);
     await_ready(w, top); unwatch(w);
+    CFUUIDBytes u; double start = now_ms(); bool has;
+    while (!(has = history_uuid(root, &u)) && now_ms() - start < 5000) usleep(50000);
+    struct statfs fs; must(statfs(root, &fs) == 0, "statfs");
+    report("C.history.available", has ? "observed" : "unsupported", "\"history_uuid\":%s,\"waited_ms\":%.0f,\"hidden_mount\":%s",
+           has ? "true" : "false", now_ms() - start, fs.f_flags & MNT_DONTBROWSE ? "true" : "false");
     close(tree); close(top);
 }
 void run_checkpoint(const char *root, const char *state, bool race) {
@@ -451,6 +513,7 @@ void run_mutate(const char *root, const char *g) {
     } else if (!strcmp(g, "burst")) {
         for (int i = 0; i < 5000; i++) { snprintf(n, sizeof n, "d12/burst%04d", i); make_file(t, n, ""); }
         for (int i = 0; i < 5000; i += 2) { snprintf(n, sizeof n, "d12/burst%04d", i); OK(unlinkat(t, n, 0)); }
+    } else if (!strcmp(g, "former-link")) { OK(unlinkat(t, "d10/f00", 0));   // its alias went in "hardlink"
     } else if (!strcmp(g, "remount")) { put_tag(t, "d16/f01", "before-detach"); make_file(t, "d16/before-detach", "");
     } else if (!strcmp(g, "reattached")) { put_tag(t, "d17/f01", "after-attach"); make_file(t, "d17/after-attach", "");
     } else if (!strcmp(g, "revoke")) OK(fchmodat(t, "d13", 0, 0));
@@ -499,14 +562,15 @@ void run_replay(const char *root, const char *state, const char *group, bool lat
         for (size_t i = 0; i < places; i++) refresh(root, &plain, t[i].path, t[i].scope == SCOPE_SUBTREE, false, &ignore);
         without_aliases = differences(&plain, &fresh, first_plain, sizeof first_plain);
     }
-    bool replaced = !strcmp(group, "replaced"), soft = late || !strcmp(group, "mmap");
+    bool replaced = !strcmp(group, "replaced"), soft = late || !strcmp(group, "mmap") || !strcmp(group, "former-link");
     const char *id = replaced ? "C.replay.volume-replaced" : late ? "C.replay.negative-late-cursor" : "C.replay.recover";
 #define REPLAY "\"group\":\"%s\",\"history_uuid\":%s,\"admitted\":%s,\"history_done\":%s,\"events\":%zu,\"after_history_done\":%zu,\"drop_flags\":%u," \
     "\"places\":%zu,\"scope\":\"%s\",\"entries_read\":%ld,\"dirs_read\":%ld,\"replay_ms\":%.1f,\"reconcile_ms\":%.2f,\"full_entries\":%ld,\"full_dirs\":%ld," \
     "\"full_ms\":%.2f,\"differences\":%ld,\"first_difference\":\"%s\",\"differences_without_alias_lookup\":%ld", \
     group, has ? "true" : "false", admit == SCOPE_NONE ? "true" : "false", done ? "true" : "false", events, live, flags, places, scopes[widest], \
     inc.entries, inc.dirs, replay_ms, recover_ms, all.entries, all.dirs, scan_ms, diff, first, without_aliases
-    if (soft) report(id, "observed", REPLAY);
+    if (!replaced && admit == SCOPE_FULL) report("C.replay.rescan-only", "unsupported", REPLAY);   // proves nothing about history
+    else if (soft) report(id, "observed", REPLAY);
     else check(diff == 0 && (!replaced || admit == SCOPE_FULL), id, REPLAY);
     free(t); free(base.v); free(plain.v); free(fresh.v);
 }

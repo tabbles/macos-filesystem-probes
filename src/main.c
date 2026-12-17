@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/mount.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -58,10 +59,12 @@ bool same_file(const struct stat *a, const struct stat *b) {
            a->st_birthtimespec.tv_sec == b->st_birthtimespec.tv_sec &&
            a->st_birthtimespec.tv_nsec == b->st_birthtimespec.tv_nsec;
 }
-void volume_uuid(const char *mount, uuid_t out) {
+void volume_uuid(const char *path, uuid_t out) {
+    struct statfs fs;
+    must(statfs(path, &fs) == 0, "statfs");
     struct attrlist al = { .bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID };
     struct __attribute__((packed, aligned(4))) { uint32_t len; uuid_t uuid; } buf;
-    must(getattrlist(mount, &al, &buf, sizeof buf, 0) == 0, "volume UUID");
+    must(getattrlist(fs.f_mntonname, &al, &buf, sizeof buf, 0) == 0, "volume UUID");
     memcpy(out, buf.uuid, sizeof(uuid_t));
 }
 object_id object_of(const struct stat *st, const uuid_t volume) {

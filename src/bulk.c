@@ -77,7 +77,9 @@ typedef void (*visitor)(const entry *e, void *arg);
 // Entries seen, or -1 with errno. Counts system calls.
 static long bulk(int fd, struct attrlist *al, void *buf, size_t cap, long *calls, visitor visit, void *arg) {
     long total = 0; entry e;
-    uint64_t opt = al->forkattr ? FSOPT_ATTR_CMN_EXTENDED : 0;
+    // GEN_COUNT and DOCUMENT_ID share their bits with obsolete attributes without this option.
+    bool extra = al->forkattr || (al->commonattr & (ATTR_CMN_GEN_COUNT | ATTR_CMN_DOCUMENT_ID));
+    uint64_t opt = extra ? FSOPT_ATTR_CMN_EXTENDED : 0;
     for (;;) {
         int n = getattrlistbulk(fd, al, buf, cap, opt);
         ++*calls;

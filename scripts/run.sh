@@ -13,7 +13,10 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/apfs-probe.XXXXXX") || exit 1
 work=$(cd "$work" && pwd -P)
 
 mounted() { mount | grep -qF " on $work/mnt-$1 "; }
-attach() { hdiutil attach -quiet -nobrowse -owners on -mountpoint "$work/mnt-$1" "$work/$1.sparseimage" && mounted "$1"; }
+attach() {                                              # "browse" is mounted visibly, the others hidden
+  local hide=-nobrowse; [ "$1" = browse ] && hide=
+  hdiutil attach -quiet $hide -owners on -mountpoint "$work/mnt-$1" "$work/$1.sparseimage" && mounted "$1"
+}
 create() {                                              # label, format, size
   mkdir "$work/mnt-$1" && hdiutil create -quiet -size "$3" -type SPARSE -fs "$2" -volname "probe-$1" "$work/$1" && attach "$1"
 }
@@ -42,21 +45,25 @@ cases() {
   local v group policy
   need create ci APFS 2g
   need create cs "Case-sensitive APFS" 2g
-  for v in ci cs; do
-    [ $v = ci ] && policy=insensitive || policy=sensitive
+  need create browse APFS 2g
+  need mkdir "$work/mnt-host"                           # a plain folder on this Mac's own volume
+  for v in ci cs browse host; do
+    [ $v = cs ] && policy=sensitive || policy=insensitive
     echo "== $v"
-    run $v identity $policy; run $v xattr; run $v matrix; run $v events; run $v fixture
-    for group in none ordinary rename parent hardlink burst revoke restore mmap; do
+    case $v in ci|cs) run $v identity $policy; run $v xattr; run $v matrix;; esac
+    run $v events; run $v fixture
+    for group in none ordinary rename parent hardlink former-link burst revoke restore mmap; do
       run $v checkpoint "$work/$v.state"; run $v mutate $group; run $v replay "$work/$v.state" $group
     done
     run $v checkpoint "$work/$v.race" race
     run $v replay "$work/$v.race" changed-during-checkpoint; run $v replay "$work/$v.race" changed-during-checkpoint late
+    [ $v = host ] && continue
     run $v remount-save "$work/$v.id"; run $v checkpoint "$work/$v.state"; run $v mutate remount
     need detach $v; need attach $v
     run $v mutate reattached; run $v replay "$work/$v.state" remount; run $v remount-check "$work/$v.id"
   done
-  run cs replay "$work/ci.state" replaced
-  detach ci; detach cs
+  run browse replay "$work/host.state" replaced
+  detach ci; detach cs; detach browse
 }
 bench() {
   local n b mode r

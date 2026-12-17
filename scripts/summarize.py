@@ -23,7 +23,7 @@ def details(case):
     return [(r["volume"], r["status"], r["detail"]) for r in rows if r["case"] == case]
 
 
-keys = ["scope", "events", "entries_read", "full_entries", "replay_ms", "reconcile_ms", "full_ms", "differences", "differences_without_alias_lookup"]
+keys = ["admitted", "history_done", "scope", "events", "entries_read", "full_entries", "replay_ms", "reconcile_ms", "full_ms", "differences", "differences_without_alias_lookup"]
 table("Checkpoint replay", ["volume", "case", "group", "result"] + keys,
       [[r["volume"], r["case"].split(".")[-1], r["detail"]["group"], r["status"]] + [r["detail"][k] for k in keys]
        for r in rows if r["case"].startswith("C.replay")])
@@ -31,6 +31,8 @@ table("Bulk attributes", ["volume", "attribute", "result", "files", "dirs", "oth
       [[v, d["attribute"], s if not d["errno"] else f"errno {d['errno']}", d["valid_files"], d["valid_dirs"], d["valid_other"], f"{d['agree']}/{d['compared']}"]
        for v, s, d in details("D.matrix") if v == "ci"])
 
+table("Deleting a file's last name", ["volume", "sequence", "round", "file stream: file", "file stream: parent", "directory stream: parent"],
+      [[v] + list(d.values()) for v, _, d in details("C.events.last-link")])
 runs, prints = defaultdict(list), defaultdict(set)
 for v, _, d in details("D.bench"):
     runs[v, d["cache"], d["mode"]].append(d)

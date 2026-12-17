@@ -22,7 +22,7 @@ int open_dir(int parent, const char *name);          // creates it when missing
 struct stat look(int dir, const char *name);         // fstatat without following
 bool exists(int dir, const char *name);
 bool same_file(const struct stat *a, const struct stat *b);
-void volume_uuid(const char *mount, uuid_t out);
+void volume_uuid(const char *path, uuid_t out);     // of the volume holding path
 object_id object_of(const struct stat *st, const uuid_t volume);
 bool extended(int dir, const char *name, uint64_t *link_id, uint64_t *ext_flags);
 uint64_t hash_bytes(uint64_t seed, const void *data, size_t n);
