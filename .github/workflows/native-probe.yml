@@ -1,0 +1,40 @@
+name: native-probe
+
+on:
+  push:
+    branches: [research/apfs-local-probe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-probe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  apfs:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Environment and SDK declarations
+        run: scripts/environment.sh --declarations
+      - name: Disk image capability
+        run: |
+          work=$(mktemp -d)
+          for fs in APFS "Case-sensitive APFS"; do
+            name=$(echo "$fs" | tr -d ' ')
+            mkdir "$work/mnt-$name"
+            hdiutil create -quiet -size 64m -type SPARSE -fs "$fs" -volname probe "$work/$name"
+            hdiutil attach -nobrowse -owners on -mountpoint "$work/mnt-$name" "$work/$name.sparseimage"
+            touch "$work/mnt-$name/a"
+            [ -e "$work/mnt-$name/A" ] && echo "$fs: case-insensitive" || echo "$fs: case-sensitive"
+            hdiutil detach -quiet "$work/mnt-$name"
+          done
+          rm -rf "$work"
+      - name: Documented semantics
+        run: |
+          for page in getattrlistbulk renameatx_np; do man 2 "$page" | col -b | head -330; done
+          man 2 getattrlist | col -b | grep -nE -A14 'ATTR_CMN_(FILEID|GEN_COUNT|DOCUMENT_ID|EXTENDED_SECURITY|OBJPERMANENTID|RETURNED_ATTRS|ERROR)|ATTR_CMNEXT_(EXT_FLAGS|LINKID|RECURSIVE_GENCOUNT)|PERSISTENTOBJECTIDS|EF_' | head -260
