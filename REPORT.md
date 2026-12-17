@@ -1,7 +1,7 @@
 # What local APFS guarantees to a file index
 
 Native results for macOS 15.8.3 on Apple silicon, tested at commit `dd275e21b08bcb5712d58f088b308efd1fcf9787` in
-[this run](https://github.com/tabbles/macos-filesystem-probes/actions/runs/50051051696), twice without a failed check. Each time: 465 observed, 381 pass, 16 unsupported. Later commits may change only documentation.
+[this run](https://github.com/tabbles/macos-filesystem-probes/actions/runs/50051051696), twice without a failed check. Each time: 465 observed, 381 pass, 16 unsupported. Later commits change only documentation and when the workflow runs.
 
 Each statement is marked by where it comes from: **documented** (Apple's manual pages or SDK
 headers), **observed** (these runs), **model** (arithmetic or an injected condition) or

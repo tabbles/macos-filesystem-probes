@@ -22,8 +22,9 @@ scripts/environment.sh --declarations                 # SDK declarations the pro
 Run it as an ordinary user. It refuses to run as root and needs no extra permissions. Leave the
 machine idle during the benchmark. On Linux, `make test` runs the portable parser and model tests.
 
-In CI, a push to `research/apfs-local-probe` runs the correctness cases and the benchmarks on four
-separate `macos-15` runners. Nothing runs anywhere but Darwin arm64. Each job keeps its
+In CI, a push to `main` or `research/apfs-local-probe` runs the correctness cases and the benchmarks
+on four separate `macos-15` runners, unless it changes only Markdown. Once the workflow is on `main`,
+it can also be started by hand from the Actions page. Nothing runs anywhere but Darwin arm64. Each job keeps its
 `results/` folder as an artifact for 14 days.
 
 ## What it touches

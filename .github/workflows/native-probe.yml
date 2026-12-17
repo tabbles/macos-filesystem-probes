@@ -2,8 +2,9 @@ name: native-probe
 
 on:
   push:
-    branches: [research/apfs-local-probe]
+    branches: [main, research/apfs-local-probe]
     paths-ignore: ['**.md']
+  workflow_dispatch:
 
 permissions:
   contents: read
