@@ -1,1 +1,61 @@
-# Research Repo
+# macOS filesystem probes
+
+A standalone native probe of what local APFS guarantees to a program that indexes files and
+stores small values in extended attributes. It tests file identity, safe extended-attribute
+updates, bulk metadata reads, and recovery from an FSEvents checkpoint.
+
+It is research code, not a library. Results belong to the recorded macOS version, SDK and
+volume. [REPORT.md](REPORT.md) holds the findings once a native run has passed.
+
+## Run it
+
+On a Mac with Apple silicon and the Xcode command line tools (`xcode-select --install`):
+
+```bash
+scripts/run.sh                                        # every case, 1,000-file benchmark
+PARTS=cases scripts/run.sh                            # correctness only
+PARTS=bench TIERS="1000 10000 100000" scripts/run.sh  # larger benchmarks
+scripts/environment.sh --declarations                 # SDK declarations the probe relies on
+```
+
+Run it as an ordinary user. It refuses to run as root and needs no extra permissions. Leave the
+machine idle during the benchmark. On Linux, `make test` runs the portable parser and model tests.
+
+In CI, a push to `research/apfs-local-probe` runs the correctness cases and the benchmark on two
+separate `macos-15` runners. Nothing runs anywhere but Darwin arm64. Each job keeps its
+`results/` folder as an artifact for 14 days.
+
+## What it touches
+
+`run.sh` creates sparse APFS disk images in a new temporary folder, works only inside them, and
+detaches and removes only those. All files, names and attribute values are synthetic. It reads no
+user folder and no other volume.
+
+## Reading the results
+
+`results/results.jsonl` has one line per case: volume, case ID, status and details.
+
+| Status | Meaning |
+|---|---|
+| `pass`, `fail` | An assertion. Any `fail` makes the run fail. |
+| `observed` | A measurement or behavior that is recorded, not asserted. |
+| `unsupported` | The system refused the operation. The `errno` is recorded. |
+
+Exit code 3 from the probe is a harness error: the case could not be set up, so it says nothing
+about macOS. `ci` is a case-insensitive APFS volume, `cs` a case-sensitive one, and `benchN` an
+image with N files. A detail marked `"model": true` is arithmetic or an injected condition, not a
+physical observation.
+
+| Cases | Source | Question |
+|---|---|---|
+| `A.*` | `src/identity.c` | What identifies a file, and does an action reach the intended one? |
+| `B.*` | `src/xattr.c` | Can two authors update one attribute safely? |
+| `C.*` | `src/events.c` | What do FSEvents report, and can an index catch up after a stop? |
+| `D.*` | `src/bulk.c` | What does `getattrlistbulk` return, and how fast? |
+| `E.*` | `src/bulk.c`, `src/model.c` | How are file IDs distributed, and what does storing them cost? |
+
+To repeat one case, build with `make native` and run `build/probe` without arguments for its usage.
+
+## License
+
+AGPL-3.0, see [LICENSE](LICENSE).
