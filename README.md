@@ -5,7 +5,7 @@ stores small values in extended attributes. It tests file identity, safe extende
 updates, bulk metadata reads, and recovery from an FSEvents checkpoint.
 
 It is research code, not a library. Results belong to the recorded macOS version, SDK and
-volume. [REPORT.md](REPORT.md) holds the findings once a native run has passed.
+volume. [REPORT.md](REPORT.md) holds the findings and the exact commit they were tested at.
 
 ## Run it
 
@@ -14,6 +14,7 @@ On a Mac with Apple silicon and the Xcode command line tools (`xcode-select --in
 ```bash
 scripts/run.sh                                        # every case, 1,000-file benchmark
 PARTS=cases scripts/run.sh                            # correctness only
+PARTS=cases VOLUMES="browse host" scripts/run.sh      # only some of the volumes
 PARTS=bench TIERS="1000 10000 100000" scripts/run.sh  # larger benchmarks
 scripts/environment.sh --declarations                 # SDK declarations the probe relies on
 ```
@@ -21,15 +22,16 @@ scripts/environment.sh --declarations                 # SDK declarations the pro
 Run it as an ordinary user. It refuses to run as root and needs no extra permissions. Leave the
 machine idle during the benchmark. On Linux, `make test` runs the portable parser and model tests.
 
-In CI, a push to `research/apfs-local-probe` runs the correctness cases and the benchmark on two
+In CI, a push to `research/apfs-local-probe` runs the correctness cases and the benchmarks on four
 separate `macos-15` runners. Nothing runs anywhere but Darwin arm64. Each job keeps its
 `results/` folder as an artifact for 14 days.
 
 ## What it touches
 
-`run.sh` creates sparse APFS disk images in a new temporary folder, works only inside them, and
-detaches and removes only those. All files, names and attribute values are synthetic. It reads no
-user folder and no other volume.
+`run.sh` creates one new temporary folder. It holds sparse APFS disk images and a plain folder for the
+cases on the Mac's own volume. Everything happens inside it, and only its images are detached. Two
+images are mounted visibly, so they appear in Finder during the run. All files, names and attribute values are synthetic. It reads no
+user folder and no other disk.
 
 ## Reading the results
 
@@ -42,7 +44,8 @@ user folder and no other volume.
 | `unsupported` | The system refused the operation. The `errno` is recorded. |
 
 Exit code 3 from the probe is a harness error: the case could not be set up, so it says nothing
-about macOS. `ci` is a case-insensitive APFS volume, `cs` a case-sensitive one, and `benchN` an
+about macOS. `ci` is a case-insensitive APFS image mounted hidden, `cs` a case-sensitive and `browse`
+a case-insensitive one mounted visibly, `host` the folder on the Mac's own volume, and `benchN` an
 image with N files. A detail marked `"model": true` is arithmetic or an injected condition, not a
 physical observation.
 
