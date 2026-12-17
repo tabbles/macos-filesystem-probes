@@ -657,7 +657,10 @@ void run_replay(const char *root, const char *state, const char *group, bool lat
         for (size_t i = 0; i < swept.n; i++) if (swept.v[i].linked) {
             char p[160]; memcpy(p, swept.v[i].path, sizeof p); rechecked++;
             size_t n = swept.n; refresh(root, &swept, p, false, true, &extra);
-            if (swept.n < n) i = (size_t)-1, rechecked = 0;  // entries moved: start again
+            if (swept.n == n) continue;
+            char *slash = strrchr(p, '/');                   // a silent delete hides the folder's own change too
+            if (slash) { *slash = 0; refresh(root, &swept, p, false, true, &extra); }
+            i = (size_t)-1; rechecked = 0;                   // entries moved: start again
         }
         recheck_ms = now_ms() - s0;
         with_recheck = differences(&swept, &fresh, ignored, sizeof ignored);
