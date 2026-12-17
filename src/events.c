@@ -356,7 +356,7 @@ void run_events(const char *root) {
 typedef struct {
     char path[160];
     uint64_t id, size, tag; uint32_t mode, links;
-    struct timespec birth, mtime, ctime; bool blind, suspect;
+    struct timespec birth, mtime, ctime; bool blind, linked;  // linked: seen with a second name, now or earlier
 } item;
 typedef struct { item *v; size_t n, cap; } inventory;
 typedef struct { long entries, dirs; } work;
@@ -375,8 +375,7 @@ static bool fill(const char *root, const char *rel, item *it, work *w) {
     if (S_ISREG(st.st_mode)) {
         uint8_t buf[256]; ssize_t n = getxattr(p, TAG_XATTR, buf, sizeof buf, 0, XATTR_NOFOLLOW);
         it->tag = n >= 0 ? hash_bytes(99, buf, (size_t)n) : errno == ENOATTR ? 0 : 1;
-        uint64_t link = 0, ext;                              // may have, or have had, another name
-        it->suspect = st.st_nlink > 1 || !extended(AT_FDCWD, p, &link, &ext) || link != st.st_ino;
+        it->linked = st.st_nlink > 1;
     } else if (S_ISDIR(st.st_mode)) {
         int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         it->blind = fd < 0; if (fd >= 0) close(fd);
@@ -458,6 +457,7 @@ static void refresh(const char *root, inventory *v, const char *path, bool deep,
     item now = {0}, old = {0}; item *was = find(v, path);
     bool had = was != NULL, there = fill(root, path, &now, w) && (!careful || spelled_so(root, path, w));
     if (had) old = *was;
+    if (had && there && old.id == now.id) now.linked |= old.linked;
     if (!there) {
         if (had) drop(v, path, true);
     } else {
@@ -554,7 +554,13 @@ void run_checkpoint(const char *root, const char *state, bool race) {
         settle(w, 500, 5000); close(d); unwatch(w);
     }
     h.after = FSEventsGetCurrentEventId(); h.count = v.n;
-    FILE *f = fopen(state, "wb");
+    // Nothing on the file tells that it had a second name once, so carry that over from the previous checkpoint.
+    header old; item was; FILE *f = fopen(state, "rb");
+    if (f && fread(&old, sizeof old, 1, f) == 1 && !uuid_compare(old.volume, h.volume))
+        while (fread(&was, sizeof was, 1, f) == 1) if (was.linked)
+            for (size_t i = 0; i < v.n; i++) v.v[i].linked |= v.v[i].id == was.id;
+    if (f) fclose(f);
+    f = fopen(state, "wb");
     must(f && fwrite(&h, sizeof h, 1, f) == 1 && fwrite(v.v, sizeof *v.v, v.n, f) == v.n && fclose(f) == 0, state);
     free(v.v); close(top);
 }
@@ -583,6 +589,7 @@ void run_mutate(const char *root, const char *g) {
         for (int i = 0; i < 5000; i++) { snprintf(n, sizeof n, "d12/burst%04d", i); make_file(t, n, ""); }
         for (int i = 0; i < 5000; i += 2) { snprintf(n, sizeof n, "d12/burst%04d", i); OK(unlinkat(t, n, 0)); }
     } else if (!strcmp(g, "former-link")) { OK(unlinkat(t, "d10/f00", 0));   // its alias went in "hardlink"
+    } else if (!strcmp(g, "short-link")) { OK(linkat(t, "d18/f00", t, "d18/brief", 0)); OK(unlinkat(t, "d18/brief", 0)); OK(unlinkat(t, "d18/f00", 0));
     } else if (!strcmp(g, "remount")) { put_tag(t, "d16/f01", "before-detach"); make_file(t, "d16/before-detach", "");
     } else if (!strcmp(g, "reattached")) { put_tag(t, "d17/f01", "after-attach"); make_file(t, "d17/after-attach", "");
     } else if (!strcmp(g, "revoke")) OK(fchmodat(t, "d13", 0, 0));
@@ -615,6 +622,9 @@ void run_replay(const char *root, const char *state, const char *group, bool lat
         pthread_mutex_lock(&w->lock);                        // no more events from here on
         events = w->n;
         for (size_t i = 0; i < w->n; i++) live += w->v[i].live && in_tree(w->v[i].path);
+        for (size_t i = 0; i < w->n; i++)                    // the second name may have come and gone since the checkpoint
+            if (w->v[i].flags & (kFSEventStreamEventFlagItemIsHardlink | kFSEventStreamEventFlagItemIsLastHardlink) && w->v[i].file_id)
+                for (size_t k = 0; k < base.n; k++) base.v[k].linked |= base.v[k].id == w->v[i].file_id;
         places = targets_of(w, &t, &widest, &flags); widest = rc_finish(widest, done);
         pthread_mutex_unlock(&w->lock); unwatch(w);
     } else widest = SCOPE_FULL;
@@ -641,27 +651,27 @@ void run_replay(const char *root, const char *state, const char *group, bool lat
         path_local = differences(&local, &fresh, ignored, sizeof ignored);
     }
     // Events plus a recheck of every entry that has, or had, another name.
-    long with_suspects = -1, suspects = 0; double suspect_ms = 0; work extra = {0};
+    long with_recheck = -1, rechecked = 0; double recheck_ms = 0; work extra = {0};
     if (swept.v) {
         double s0 = now_ms();
-        for (size_t i = 0; i < swept.n; i++) if (swept.v[i].suspect) {
-            char p[160]; memcpy(p, swept.v[i].path, sizeof p); suspects++;
+        for (size_t i = 0; i < swept.n; i++) if (swept.v[i].linked) {
+            char p[160]; memcpy(p, swept.v[i].path, sizeof p); rechecked++;
             size_t n = swept.n; refresh(root, &swept, p, false, true, &extra);
-            if (swept.n < n) i = (size_t)-1, suspects = 0;   // entries moved: start again
+            if (swept.n < n) i = (size_t)-1, rechecked = 0;  // entries moved: start again
         }
-        suspect_ms = now_ms() - s0;
-        with_suspects = differences(&swept, &fresh, ignored, sizeof ignored);
+        recheck_ms = now_ms() - s0;
+        with_recheck = differences(&swept, &fresh, ignored, sizeof ignored);
     }
-    bool replaced = !strcmp(group, "replaced"), soft = late || !strcmp(group, "mmap") || !strcmp(group, "former-link");
+    bool replaced = !strcmp(group, "replaced"), soft = late || !strcmp(group, "mmap"), recheck = !strcmp(group, "former-link") || !strcmp(group, "short-link");
     const char *id = replaced ? "C.replay.volume-replaced" : late ? "C.replay.negative-late-cursor" : "C.replay.recover";
 #define REPLAY "\"group\":\"%s\",\"history_uuid\":%s,\"admitted\":%s,\"history_done\":%s,\"events\":%zu,\"after_history_done\":%zu,\"drop_flags\":%u," \
     "\"places\":%zu,\"scope\":\"%s\",\"entries_read\":%ld,\"dirs_read\":%ld,\"replay_ms\":%.1f,\"reconcile_ms\":%.2f,\"full_entries\":%ld,\"full_dirs\":%ld," \
     "\"full_ms\":%.2f,\"differences\":%ld,\"first_difference\":\"%s\",\"differences_path_local\":%ld,\"differences_naive\":%ld,\"caught_up_ms\":%.1f," \
-    "\"differences_with_suspects\":%ld,\"suspects\":%ld,\"suspect_ms\":%.2f", \
+    "\"differences_with_recheck\":%ld,\"rechecked\":%ld,\"recheck_ms\":%.2f", \
     group, has ? "true" : "false", admit == SCOPE_NONE ? "true" : "false", done ? "true" : "false", events, live, flags, places, scopes[widest], \
-    inc.entries, inc.dirs, replay_ms, recover_ms, all.entries, all.dirs, scan_ms, diff, first, path_local, naive, caught_up_ms, with_suspects, suspects, suspect_ms
+    inc.entries, inc.dirs, replay_ms, recover_ms, all.entries, all.dirs, scan_ms, diff, first, path_local, naive, caught_up_ms, with_recheck, rechecked, recheck_ms
     if (!replaced && admit == SCOPE_FULL) report("C.replay.rescan-only", "unsupported", REPLAY);   // proves nothing about history
     else if (soft) report(id, "observed", REPLAY);
-    else check(diff == 0 && (!replaced || admit == SCOPE_FULL), id, REPLAY);
+    else check((recheck ? with_recheck : diff) == 0 && (!replaced || admit == SCOPE_FULL), id, REPLAY);
     free(t); free(base.v); free(plain.v); free(local.v); free(swept.v); free(fresh.v);
 }

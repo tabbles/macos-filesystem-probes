@@ -54,7 +54,7 @@ cases() {
     esac
     case $v in ci|cs) run $v identity $policy; run $v xattr; run $v matrix;; esac
     run $v events; run $v former before; run $v fixture
-    for group in none ordinary rename parent hardlink former-link burst revoke restore mmap; do
+    for group in none ordinary rename parent hardlink former-link short-link burst revoke restore mmap; do
       run $v checkpoint "$work/$v.state"; run $v mutate $group; run $v replay "$work/$v.state" $group
     done
     run $v checkpoint "$work/$v.race" race
