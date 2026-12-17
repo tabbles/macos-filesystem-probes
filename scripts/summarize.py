@@ -23,7 +23,7 @@ def details(case):
     return [(r["volume"], r["status"], r["detail"]) for r in rows if r["case"] == case]
 
 
-keys = ["admitted", "history_done", "scope", "events", "entries_read", "full_entries", "replay_ms", "reconcile_ms", "full_ms", "differences", "differences_without_alias_lookup"]
+keys = ["admitted", "history_done", "scope", "events", "entries_read", "full_entries", "after_history_done", "drop_flags", "reconcile_ms", "full_ms", "differences", "differences_path_local", "differences_naive"]
 table("Checkpoint replay", ["volume", "case", "group", "result"] + keys,
       [[r["volume"], r["case"].split(".")[-1], r["detail"]["group"], r["status"]] + [r["detail"][k] for k in keys]
        for r in rows if r["case"].startswith("C.replay")])

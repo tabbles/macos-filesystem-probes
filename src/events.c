@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/xattr.h>
@@ -149,12 +150,13 @@ static bool settle(watcher *w, double quiet, double ms) {
     return ok;
 }
 // A stream is ready once it has reported a file made after it was started.
+// The same marker shows that a replay has caught up with everything done before it.
 static void await_ready(watcher *w, int top) {
-    char name[64];
+    static int made; char name[64];
     for (int i = 0; i < 20; i++) {
-        snprintf(name, sizeof name, "ready-%d-%d", getpid(), i);
+        snprintf(name, sizeof name, "ready-%d-%d", getpid(), made++);
         make_file(top, name, "");
-        if (await_path(w, name, 1000)) { settle(w, 200, 5000); return; }
+        if (await_path(w, name, 1000)) return;
     }
     must(false, "stream never became ready");
 }
@@ -385,9 +387,26 @@ static long differences(const inventory *a, const inventory *b, char *first, siz
 }
 
 // --- Reconciliation: events name places to look, never what happened there.
-static void refresh(const char *root, inventory *v, const char *path, bool deep, bool aliases, work *w) {
+// A path also resolves through another spelling of its name on a case-insensitive volume.
+static bool spelled_so(const char *root, const char *rel, work *w) {
+    char p[PATH_MAX]; full_path(p, root, rel);
+    const char *name = strrchr(rel, '/') ? strrchr(rel, '/') + 1 : rel;
+    struct attrlist al = { .bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_NAME };
+    struct { uint32_t len; attrreference_t ref; char text[1024]; } buf;
+    if (getattrlist(p, &al, &buf, sizeof buf, FSOPT_NOFOLLOW) != 0) return false;
+    if (!strcmp((char *)&buf.ref + buf.ref.attr_dataoffset, name)) return true;
+    // The system may answer with another hard link's name, so let the folder decide.
+    p[strlen(p) - strlen(name) - 1] = 0;
+    DIR *d = opendir(p); bool found = false;
+    if (!d) return false;
+    w->dirs++;
+    for (struct dirent *e; !found && (e = readdir(d));) found = !strcmp(e->d_name, name);
+    closedir(d);
+    return found;
+}
+static void refresh(const char *root, inventory *v, const char *path, bool deep, bool careful, work *w) {
     item now = {0}, old = {0}; item *was = find(v, path);
-    bool had = was != NULL, there = fill(root, path, &now, w);
+    bool had = was != NULL, there = fill(root, path, &now, w) && (!careful || spelled_so(root, path, w));
     if (had) old = *was;
     if (!there) {
         if (had) drop(v, path, true);
@@ -401,7 +420,7 @@ static void refresh(const char *root, inventory *v, const char *path, bool deep,
             *find(v, path) = now;
         } else { append(v, &now); sort(v); }
     }
-    if (!aliases) return;
+    if (!careful) return;
     // One object can have several entries, and an event names only one of them.
     uint64_t ids[2] = { had && old.links > 1 && !S_ISDIR(old.mode) ? old.id : 0, there && now.links > 1 && !S_ISDIR(now.mode) ? now.id : 0 };
     for (size_t i = 0; i < v->n; i++) {
@@ -537,40 +556,47 @@ void run_replay(const char *root, const char *state, const char *group, bool lat
                          late ? h.after : h.before, FSEventsGetCurrentEventId() };
     rc_scope admit = rc_admit(&cp), widest = SCOPE_NONE; bool done = false; uint32_t flags = 0;
     size_t events = 0, live = 0, places = 0; work inc = {0}, all = {0}; double replay_ms = 0, recover_ms;
-    target *t = NULL; char first[220], first_plain[220]; long without_aliases = -1;
+    inventory local = {0}; target *t = NULL; char first[220], ignored[220]; long naive = -1, path_local = -1; double caught_up_ms = 0;
     if (admit == SCOPE_NONE) {
         watcher *w = watch(root, true, cp.saved_cursor, 0);
         done = await_history(w, 20000); replay_ms = now_ms() - t0;
-        settle(w, 300, 10000);                               // late live events belong to the gap too
+        int top = open(root, O_RDONLY | O_DIRECTORY); must(top >= 0, root);
+        double m = now_ms(); await_ready(w, top); caught_up_ms = now_ms() - m; close(top);
+        pthread_mutex_lock(&w->lock);                        // no more events from here on
         events = w->n;
-        for (size_t i = 0; i < w->n; i++) live += w->v[i].live;
-        places = targets_of(w, &t, &widest, &flags); widest = rc_finish(widest, done); unwatch(w);
+        for (size_t i = 0; i < w->n; i++) live += w->v[i].live && in_tree(w->v[i].path);
+        places = targets_of(w, &t, &widest, &flags); widest = rc_finish(widest, done);
+        pthread_mutex_unlock(&w->lock); unwatch(w);
     } else widest = SCOPE_FULL;
+    if (admit == SCOPE_NONE) {                               // also kept for what a smaller scope would have given
+        plain.v = malloc(base.n * sizeof *plain.v); local.v = malloc(base.n * sizeof *local.v); must(plain.v && local.v, "copy");
+        plain.n = plain.cap = local.n = local.cap = base.n;
+        memcpy(plain.v, base.v, base.n * sizeof *base.v); memcpy(local.v, base.v, base.n * sizeof *base.v);
+    }
     double t1 = now_ms();
     if (widest == SCOPE_FULL) { base.n = 0; scan_into(root, "tree", &base, &inc); sort(&base); }
-    else {
-        plain.v = malloc(base.n * sizeof *plain.v); must(plain.v != NULL, "copy");
-        plain.n = plain.cap = base.n; memcpy(plain.v, base.v, base.n * sizeof *plain.v);
-        t1 = now_ms();
-        for (size_t i = 0; i < places; i++) refresh(root, &base, t[i].path, t[i].scope == SCOPE_SUBTREE, true, &inc);
-    }
+    else for (size_t i = 0; i < places; i++) refresh(root, &base, t[i].path, t[i].scope == SCOPE_SUBTREE, true, &inc);
     recover_ms = now_ms() - t1; double t2 = now_ms();
     scan_into(root, "tree", &fresh, &all); sort(&fresh); double scan_ms = now_ms() - t2;
     long diff = differences(&base, &fresh, first, sizeof first);
     if (plain.v) {
         work ignore = {0};
-        for (size_t i = 0; i < places; i++) refresh(root, &plain, t[i].path, t[i].scope == SCOPE_SUBTREE, false, &ignore);
-        without_aliases = differences(&plain, &fresh, first_plain, sizeof first_plain);
+        for (size_t i = 0; i < places; i++) {
+            refresh(root, &plain, t[i].path, t[i].scope == SCOPE_SUBTREE, false, &ignore);
+            refresh(root, &local, t[i].path, t[i].scope == SCOPE_SUBTREE, true, &ignore);
+        }
+        naive = differences(&plain, &fresh, ignored, sizeof ignored);
+        path_local = differences(&local, &fresh, ignored, sizeof ignored);
     }
     bool replaced = !strcmp(group, "replaced"), soft = late || !strcmp(group, "mmap") || !strcmp(group, "former-link");
     const char *id = replaced ? "C.replay.volume-replaced" : late ? "C.replay.negative-late-cursor" : "C.replay.recover";
 #define REPLAY "\"group\":\"%s\",\"history_uuid\":%s,\"admitted\":%s,\"history_done\":%s,\"events\":%zu,\"after_history_done\":%zu,\"drop_flags\":%u," \
     "\"places\":%zu,\"scope\":\"%s\",\"entries_read\":%ld,\"dirs_read\":%ld,\"replay_ms\":%.1f,\"reconcile_ms\":%.2f,\"full_entries\":%ld,\"full_dirs\":%ld," \
-    "\"full_ms\":%.2f,\"differences\":%ld,\"first_difference\":\"%s\",\"differences_without_alias_lookup\":%ld", \
+    "\"full_ms\":%.2f,\"differences\":%ld,\"first_difference\":\"%s\",\"differences_path_local\":%ld,\"differences_naive\":%ld,\"caught_up_ms\":%.1f", \
     group, has ? "true" : "false", admit == SCOPE_NONE ? "true" : "false", done ? "true" : "false", events, live, flags, places, scopes[widest], \
-    inc.entries, inc.dirs, replay_ms, recover_ms, all.entries, all.dirs, scan_ms, diff, first, without_aliases
+    inc.entries, inc.dirs, replay_ms, recover_ms, all.entries, all.dirs, scan_ms, diff, first, path_local, naive, caught_up_ms
     if (!replaced && admit == SCOPE_FULL) report("C.replay.rescan-only", "unsupported", REPLAY);   // proves nothing about history
     else if (soft) report(id, "observed", REPLAY);
     else check(diff == 0 && (!replaced || admit == SCOPE_FULL), id, REPLAY);
-    free(t); free(base.v); free(plain.v); free(fresh.v);
+    free(t); free(base.v); free(plain.v); free(local.v); free(fresh.v);
 }

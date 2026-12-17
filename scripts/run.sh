@@ -13,8 +13,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/apfs-probe.XXXXXX") || exit 1
 work=$(cd "$work" && pwd -P)
 
 mounted() { mount | grep -qF " on $work/mnt-$1 "; }
-attach() {                                              # "browse" is mounted visibly, the others hidden
-  local hide=-nobrowse; [ "$1" = browse ] && hide=
+attach() {                                              # hidden images get no FSEvents history, visible ones do
+  local hide=-nobrowse; case $1 in cs|browse) hide=;; esac
   hdiutil attach -quiet $hide -owners on -mountpoint "$work/mnt-$1" "$work/$1.sparseimage" && mounted "$1"
 }
 create() {                                              # label, format, size
