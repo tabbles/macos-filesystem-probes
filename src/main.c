@@ -55,9 +55,7 @@ bool exists(int dir, const char *name) {
     return fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
 }
 bool same_file(const struct stat *a, const struct stat *b) {
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
-           a->st_birthtimespec.tv_sec == b->st_birthtimespec.tv_sec &&
-           a->st_birthtimespec.tv_nsec == b->st_birthtimespec.tv_nsec;
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
 void volume_uuid(const char *path, uuid_t out) {
     struct statfs fs;
@@ -67,9 +65,18 @@ void volume_uuid(const char *path, uuid_t out) {
     must(getattrlist(fs.f_mntonname, &al, &buf, sizeof buf, 0) == 0, "volume UUID");
     memcpy(out, buf.uuid, sizeof(uuid_t));
 }
+id_support volume_support(const char *path, uint32_t *valid, uint32_t *capabilities) {
+    struct statfs fs;
+    must(statfs(path, &fs) == 0, "statfs");
+    struct attrlist al = { .bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES };
+    struct __attribute__((packed, aligned(4))) { uint32_t len; vol_capabilities_attr_t caps; } buf;
+    must(getattrlist(fs.f_mntonname, &al, &buf, sizeof buf, 0) == 0, "volume capabilities");
+    *valid = buf.caps.valid[VOL_CAPABILITIES_FORMAT]; *capabilities = buf.caps.capabilities[VOL_CAPABILITIES_FORMAT];
+    // getattrlist(2): PATH_FROM_ID "implies that object IDs on this file system are persistent and not recycled".
+    return id_qualify(*valid, *capabilities, VOL_CAP_FMT_PATH_FROM_ID | VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_64BIT_OBJECT_IDS);
+}
 object_id object_of(const struct stat *st, const uuid_t volume) {
-    object_id o = { .file_id = st->st_ino, .birth_s = st->st_birthtimespec.tv_sec,
-                    .birth_ns = st->st_birthtimespec.tv_nsec };
+    object_id o = { .file_id = st->st_ino };
     memcpy(o.volume, volume, sizeof o.volume);
     return o;
 }
@@ -95,7 +102,9 @@ static int usage(void) {
     fputs("usage: probe <volume-label> <command> <mounted-root> [args]\n"
           "  identity insensitive|sensitive   remount-save FILE   remount-check FILE\n"
           "  xattr   events   former before|after   matrix\n"
-          "  fixture   checkpoint FILE [race]   mutate GROUP   replay FILE GROUP [late]\n"
+          "  reference   fixture   checkpoint FILE [race]   mutate GROUP\n"
+          "  replay FILE GROUP [late|during|injected-no-history|injected-timeout]\n"
+          "  fallback-control   resident FILE   unseen TREE REPEATS   catchup\n"
           "  corpus FILES   churn   bench MODE CACHE   ids LABEL\n", stderr);
     return 2;
 }
@@ -114,7 +123,12 @@ int main(int argc, char **argv) {
     else if (IS("fixture")) run_fixture(root);
     else if (IS("checkpoint") && a) run_checkpoint(root, a, b != NULL);
     else if (IS("mutate") && a) run_mutate(root, a);
-    else if (IS("replay") && a && b) run_replay(root, a, b, argc > 6);
+    else if (IS("replay") && a && b) run_replay(root, a, b, argc > 6 ? argv[6] : "");
+    else if (IS("reference")) run_reference(root);
+    else if (IS("fallback-control")) run_fallback_control(root);
+    else if (IS("resident") && a) run_resident(root, a);
+    else if (IS("unseen") && a && b) run_unseen(root, a, atoi(b));
+    else if (IS("catchup")) run_catchup(root);
     else if (IS("matrix")) run_matrix(root);
     else if (IS("corpus") && a) run_corpus(root, atol(a));
     else if (IS("churn")) run_churn(root);

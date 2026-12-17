@@ -21,8 +21,10 @@ void make_file(int dir, const char *name, const char *text);
 int open_dir(int parent, const char *name);          // creates it when missing
 struct stat look(int dir, const char *name);         // fstatat without following
 bool exists(int dir, const char *name);
-bool same_file(const struct stat *a, const struct stat *b);
+bool same_file(const struct stat *a, const struct stat *b);   // same device and file ID
 void volume_uuid(const char *path, uuid_t out);     // of the volume holding path
+// Does that volume say its 64-bit object IDs persist and are not recycled?
+id_support volume_support(const char *path, uint32_t *valid, uint32_t *capabilities);
 object_id object_of(const struct stat *st, const uuid_t volume);
 bool extended(int dir, const char *name, uint64_t *link_id, uint64_t *ext_flags);
 uint64_t hash_bytes(uint64_t seed, const void *data, size_t n);
@@ -32,10 +34,15 @@ void run_remount(const char *root, const char *state, bool save);
 void run_xattr(const char *root);
 void run_events(const char *root);
 void run_former(const char *root, const char *stage);
+void run_reference(const char *root);
 void run_fixture(const char *root);
 void run_checkpoint(const char *root, const char *state, bool race);
 void run_mutate(const char *root, const char *group);
-void run_replay(const char *root, const char *state, const char *group, bool late_cursor);
+void run_replay(const char *root, const char *state, const char *group, const char *mode);
+void run_fallback_control(const char *root);
+void run_resident(const char *root, const char *state);
+void run_unseen(const char *root, const char *tree, int repeats);
+void run_catchup(const char *root);
 void run_matrix(const char *root);
 void run_corpus(const char *root, long files);
 void run_churn(const char *root);

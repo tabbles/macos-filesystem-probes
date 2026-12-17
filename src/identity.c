@@ -160,7 +160,7 @@ static void hard_links(int dir, const uuid_t vol) {
     // The object is right through either path, so path choice needs its own check.
     object_id cached = object_of(&a, vol), live = object_of(&b, vol);
     issued_ref ref;
-    check(ref_issue(1, 1, &cached, &live, &ref) == REF_OK && ref_check(1, &ref, &live) == REF_OK,
+    check(ref_issue(ID_QUALIFIED, 1, 1, &cached, &live, &ref) == REF_OK && ref_check(1, &ref, &live) == REF_OK,
           "A.hardlink.reference-does-not-select-path", "\"accepted_through_other_alias\":true");
     must(unlinkat(dir, "h1", 0) == 0, "unlink alias");
     b = look(dir, "h2");
@@ -231,30 +231,6 @@ static void names(int dir, bool insensitive) {
     report("A.names.special", "observed", "\"colon_and_backslash\":true,\"invalid_utf8_errno\":%d", e);
     if (bad >= 0) close(bad);
     close(s); close(c);
-}
-
-static void references(int dir, const uuid_t vol) {
-    issued_ref ref, none;
-    make_file(dir, "ref", "1");
-    struct stat st = look(dir, "ref");
-    object_id cached = object_of(&st, vol), live = cached;
-    must(ref_issue(1, 1, &cached, &live, &ref) == REF_OK, "issue");
-    must(excl(dir, "ref", dir, "ref-moved") == 0, "rename");
-    st = look(dir, "ref-moved"); live = object_of(&st, vol);
-    check(ref_check(1, &ref, &live) == REF_OK, "A.reference.live-rename-accepted", "\"accepted\":true");
-    check(ref_check(2, &ref, &live) == REF_STALE_EPOCH, "A.reference.epoch-invalidation", "\"rejected\":true");
-
-    // Replaced after issuance, then a second issuance from the still-stale row.
-    must(unlinkat(dir, "ref-moved", 0) == 0, "unlink"); make_file(dir, "ref-moved", "2");
-    st = look(dir, "ref-moved"); live = object_of(&st, vol);
-    check(ref_check(1, &ref, &live) == REF_REPLACED, "A.reference.replaced-after-issue", "\"rejected\":true");
-    check(ref_issue(1, 1, &cached, &live, &none) == REF_ROW_STALE, "A.reference.replaced-before-issue", "\"rejected\":true");
-    // Negative control: a bare path, or an ID read only at issuance, binds the wrong object.
-    check(ref_issue(1, 1, &live, &live, &none) == REF_OK, "A.reference.negative-on-demand-issue",
-          "\"binds_replacement\":true");
-    object_id collision = live; collision.file_id = cached.file_id;
-    check(collision.file_id == ref.object.file_id && ref_check(1, &ref, &collision) == REF_REPLACED,
-          "A.reference.model-id-collision", "\"model\":true,\"bare_id_accepts\":true,\"birth_time_rejects\":true");
 }
 
 static void action_binding(int dir) {
@@ -342,7 +318,6 @@ void run_identity(const char *root, bool insensitive) {
     hard_links(dir, vol);
     symlinks(dir);
     names(dir, insensitive);
-    references(dir, vol);
     action_binding(dir);
     by_id(root, dir);
     birth_time(dir);

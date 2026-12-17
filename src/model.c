@@ -27,29 +27,42 @@ const char *pk_string(pk_cursor *c, size_t *len) {
     return s;
 }
 
-rc_scope rc_admit(const rc_checkpoint *cp) {
-    // A volume without a history UUID keeps no usable log, and a cursor ahead of the
-    // system counter belongs to another history.
-    bool ok = cp->have_checkpoint && cp->volume_uuid_same && cp->history_uuid_present &&
-              cp->history_uuid_same && cp->saved_cursor != 0 &&
-              cp->saved_cursor <= cp->current_event_id;
-    return ok ? SCOPE_NONE : SCOPE_FULL;
+const char *rc_refusal(const rc_checkpoint *cp) {
+    if (!cp->have_checkpoint) return "no-checkpoint";
+    if (!cp->volume_uuid_same) return "other-volume";
+    if (!cp->history_uuid_present) return "no-history-uuid";   // the volume keeps no usable log
+    if (!cp->history_uuid_same) return "other-history-uuid";
+    if (cp->saved_cursor == 0) return "no-cursor";
+    if (cp->saved_cursor > cp->current_event_id) return "cursor-ahead";   // from another history
+    return NULL;
 }
+rc_scope rc_admit(const rc_checkpoint *cp) { return rc_refusal(cp) ? SCOPE_STREAM : SCOPE_NONE; }
 rc_scope rc_event(uint32_t flags, bool path_is_root) {
-    if (flags & (EV_IDS_WRAPPED | EV_ROOT_CHANGED | EV_MOUNT | EV_UNMOUNT)) return SCOPE_FULL;
-    if (flags & (EV_MUST_SCAN | EV_USER_DROPPED | EV_KERNEL_DROPPED))
-        return path_is_root ? SCOPE_FULL : SCOPE_SUBTREE;
+    // FSEvents.h: after a drop, scan everything "being monitored by this stream". The path is no limit.
+    if (flags & (EV_USER_DROPPED | EV_KERNEL_DROPPED | EV_IDS_WRAPPED)) return SCOPE_STREAM;
+    if (flags & (EV_ROOT_CHANGED | EV_MOUNT | EV_UNMOUNT)) return SCOPE_FULL;
+    if (flags & EV_MUST_SCAN) return path_is_root ? SCOPE_FULL : SCOPE_SUBTREE;
     if (flags & EV_HISTORY_DONE) return SCOPE_NONE;
     return SCOPE_PATH;
 }
-rc_scope rc_finish(rc_scope widest, bool history_done) { return history_done ? widest : SCOPE_FULL; }
+void rc_widen(rc_scope *roots, size_t n, size_t named, uint32_t flags, bool path_is_root) {
+    rc_scope s = rc_event(flags, path_is_root);
+    for (size_t i = 0; i < n; i++)
+        if ((s == SCOPE_STREAM || i == named) && s > roots[i]) roots[i] = s;
+}
+rc_scope rc_finish(rc_scope widest, bool history_done) { return history_done ? widest : SCOPE_STREAM; }
+
+id_support id_qualify(uint32_t valid, uint32_t capabilities, uint32_t needed) {
+    if ((valid & capabilities & needed) == needed) return ID_QUALIFIED;
+    return (valid & needed) == needed ? ID_UNSUPPORTED : ID_UNCERTAIN;
+}
 
 bool object_same(const object_id *a, const object_id *b) {
-    return memcmp(a->volume, b->volume, sizeof a->volume) == 0 && a->file_id == b->file_id &&
-           a->birth_s == b->birth_s && a->birth_ns == b->birth_ns;
+    return memcmp(a->volume, b->volume, sizeof a->volume) == 0 && a->file_id == b->file_id;
 }
-ref_status ref_issue(uint64_t epoch, uint32_t row, const object_id *cached,
+ref_status ref_issue(id_support support, uint64_t epoch, uint32_t row, const object_id *cached,
                      const object_id *live, issued_ref *out) {
+    if (support != ID_QUALIFIED || !cached->file_id) return REF_UNQUALIFIED;
     if (!object_same(cached, live)) return REF_ROW_STALE;
     *out = (issued_ref){ .epoch = epoch, .row = row, .object = *cached };
     return REF_OK;
@@ -58,6 +71,53 @@ ref_status ref_check(uint64_t epoch, const issued_ref *ref, const object_id *liv
     if (ref->epoch != epoch) return REF_STALE_EPOCH;
     return object_same(&ref->object, live) ? REF_OK : REF_REPLACED;
 }
+
+// First position whose ID is not below `id`.
+static size_t lh_at(const link_history *h, uint64_t id) {
+    size_t lo = 0, hi = h->n;
+    while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (h->ids[mid] < id) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static bool lh_scope(const link_history *h, const object_id *o) {
+    return h->support == ID_QUALIFIED && o->file_id && !memcmp(h->volume, o->volume, sizeof h->volume);
+}
+void lh_open(link_history *h, const uint8_t volume[16], id_support support) {
+    *h = (link_history){ .support = support };
+    memcpy(h->volume, volume, sizeof h->volume);
+}
+bool lh_has(const link_history *h, const object_id *o) {
+    size_t at = lh_at(h, o->file_id);
+    return lh_scope(h, o) && at < h->n && h->ids[at] == o->file_id;
+}
+bool lh_add(link_history *h, const object_id *o) {
+    if (!lh_scope(h, o)) return false;
+    size_t at = lh_at(h, o->file_id);
+    if (at < h->n && h->ids[at] == o->file_id) return true;
+    if (h->n == h->cap) {
+        size_t cap = h->cap ? h->cap * 2 : 64;
+        uint64_t *ids = realloc(h->ids, cap * sizeof *ids);
+        if (!ids) abort();
+        h->ids = ids; h->cap = cap;
+    }
+    memmove(h->ids + at + 1, h->ids + at, (h->n - at) * sizeof *h->ids);
+    h->ids[at] = o->file_id; h->n++;
+    return true;
+}
+void lh_forget(link_history *h, const object_id *o) {
+    if (!lh_has(h, o)) return;
+    size_t at = lh_at(h, o->file_id);
+    memmove(h->ids + at, h->ids + at + 1, (h->n - at - 1) * sizeof *h->ids);
+    h->n--;
+}
+bool lh_restore(link_history *h, const link_history *saved) {
+    if (h->support != ID_QUALIFIED || saved->support != ID_QUALIFIED ||
+        memcmp(h->volume, saved->volume, sizeof h->volume)) return false;
+    object_id o;
+    memcpy(o.volume, h->volume, sizeof o.volume);
+    for (size_t i = 0; i < saved->n; i++) { o.file_id = saved->ids[i]; lh_add(h, &o); }
+    return true;
+}
+void lh_free(link_history *h) { free(h->ids); h->ids = NULL; h->n = h->cap = 0; }
 
 static unsigned width(uint64_t v) { return v ? 64u - (unsigned)__builtin_clzll(v) : 0; }
 static int by_value(const void *a, const void *b) {

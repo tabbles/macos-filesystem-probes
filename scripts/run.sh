@@ -53,10 +53,14 @@ cases() {
       *) echo "unknown volume $v" >&2; exit 2;;
     esac
     case $v in ci|cs) run $v identity $policy; run $v xattr; run $v matrix;; esac
-    run $v events; run $v former before; run $v fixture
+    run $v reference; run $v events; run $v former before; run $v fixture
+    run $v fallback-control; run $v resident "$work/$v.resident"; run $v unseen tree "$repeats"; run $v catchup
     for group in none ordinary rename parent hardlink former-link short-link burst revoke restore mmap; do
       run $v checkpoint "$work/$v.state"; run $v mutate $group; run $v replay "$work/$v.state" $group
+      run $v replay "$work/$v.state" $group injected-no-history     # the full scan must work, history or not
     done
+    run $v checkpoint "$work/$v.state"; run $v replay "$work/$v.state" during-replay during
+    run $v replay "$work/$v.state" during-replay injected-timeout
     run $v checkpoint "$work/$v.race" race
     run $v replay "$work/$v.race" changed-during-checkpoint; run $v replay "$work/$v.race" changed-during-checkpoint late
     [ $v = host ] && continue
@@ -81,12 +85,17 @@ bench() {
       for mode in $modes; do run "$b" bench "$mode" warm; done
       modes="${modes#* } ${modes%% *}"                 # rotate the order between repeats
     done
+    run "$b" unseen corpus "$repeats"
     run "$b" churn; run "$b" ids churned; detach "$b"
   done
 }
 for part in $parts; do
   case $part in cases) cases;; bench) bench;; *) echo "unknown part $part" >&2; exit 2;; esac
 done
-python3 scripts/summarize.py results/results.jsonl > results/summary.md || status=1
+ran=
+for part in $parts; do
+  if [ $part = cases ]; then ran="$ran $volumes"; else for n in $tiers; do ran="$ran bench$n"; done; fi
+done
+python3 scripts/summarize.py results/results.jsonl $ran > results/summary.md || status=1
 [ $status = 0 ] && echo "all assertions passed" || echo "some assertions FAILED"
 exit $status

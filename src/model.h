@@ -22,26 +22,51 @@ enum {
     EV_MUST_SCAN = 0x1, EV_USER_DROPPED = 0x2, EV_KERNEL_DROPPED = 0x4, EV_IDS_WRAPPED = 0x8,
     EV_HISTORY_DONE = 0x10, EV_ROOT_CHANGED = 0x20, EV_MOUNT = 0x40, EV_UNMOUNT = 0x80
 };
-typedef enum { SCOPE_NONE, SCOPE_PATH, SCOPE_SUBTREE, SCOPE_FULL } rc_scope;
+// SCOPE_FULL is everything below the one root an event belongs to, SCOPE_STREAM every root of the stream.
+typedef enum { SCOPE_NONE, SCOPE_PATH, SCOPE_SUBTREE, SCOPE_FULL, SCOPE_STREAM } rc_scope;
 typedef struct {
     bool have_checkpoint, volume_uuid_same, history_uuid_present, history_uuid_same;
     uint64_t saved_cursor, current_event_id;
 } rc_checkpoint;
-// Can history be requested at all? SCOPE_NONE means yes, SCOPE_FULL means no.
-rc_scope rc_admit(const rc_checkpoint *cp);
+// Can history be requested at all? NULL means yes, otherwise the reason why not.
+const char *rc_refusal(const rc_checkpoint *cp);
+rc_scope rc_admit(const rc_checkpoint *cp);             // SCOPE_NONE if it can, SCOPE_STREAM if not
 rc_scope rc_event(uint32_t flags, bool path_is_root);
+// Widens what each root of one stream needs after an event that named root `named`,
+// or no known root if `named` >= n. Dropped events reach every root, whatever the path says.
+void rc_widen(rc_scope *roots, size_t n, size_t named, uint32_t flags, bool path_is_root);
 // After replay: without the history-done marker, continuity is not established.
 rc_scope rc_finish(rc_scope widest, bool history_done);
 
-// --- Issued references. `row` is an internal key and never proves identity.
-typedef struct { uint8_t volume[16]; uint64_t file_id; int64_t birth_s, birth_ns; } object_id;
-typedef struct { uint64_t epoch; uint32_t row; object_id object; } issued_ref;
-typedef enum { REF_OK, REF_STALE_EPOCH, REF_REPLACED, REF_ROW_STALE } ref_status;
+// --- Object identity: the full volume UUID and the full 64-bit file ID. Birth time is
+// ordinary writable metadata and takes no part. This holds only where the volume says that its
+// IDs persist and are not recycled; every other answer is a refusal, never a weaker identity.
+typedef struct { uint8_t volume[16]; uint64_t file_id; } object_id;
+typedef enum { ID_QUALIFIED, ID_UNSUPPORTED, ID_UNCERTAIN } id_support;
+// `needed` are capability bits; a bit the volume does not mark as valid says nothing.
+id_support id_qualify(uint32_t valid, uint32_t capabilities, uint32_t needed);
 bool object_same(const object_id *a, const object_id *b);
+
+// --- Issued references. `row` is an internal key and never proves identity. The epoch says
+// which index the reference came from; it is a lifetime check, not part of the identity.
+typedef struct { uint64_t epoch; uint32_t row; object_id object; } issued_ref;
+typedef enum { REF_OK, REF_STALE_EPOCH, REF_REPLACED, REF_ROW_STALE, REF_UNQUALIFIED } ref_status;
 // `cached` is what the index row holds, `live` what is on disk now.
-ref_status ref_issue(uint64_t epoch, uint32_t row, const object_id *cached,
+ref_status ref_issue(id_support support, uint64_t epoch, uint32_t row, const object_id *cached,
                      const object_id *live, issued_ref *out);
 ref_status ref_check(uint64_t epoch, const issued_ref *ref, const object_id *live);
+
+// --- Objects that have, or once had, a second name. No attribute of a file tells, and deleting
+// its last name may go unreported, so an index has to remember. Keyed by object, never by path:
+// names come and go while the object stays. One history belongs to one qualified volume.
+typedef struct { uint8_t volume[16]; id_support support; uint64_t *ids; size_t n, cap; } link_history;
+void lh_open(link_history *h, const uint8_t volume[16], id_support support);
+bool lh_add(link_history *h, const object_id *o);        // false if it belongs to another scope
+bool lh_has(const link_history *h, const object_id *o);
+void lh_forget(link_history *h, const object_id *o);      // only once the object itself is known to be gone
+// Takes over saved history. Refused, and nothing is added, unless both are the same qualified volume.
+bool lh_restore(link_history *h, const link_history *saved);
+void lh_free(link_history *h);
 
 // --- Native-ID layouts. `ids` is sorted ascending without duplicates.
 typedef struct {
