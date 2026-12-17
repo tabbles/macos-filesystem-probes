@@ -6,7 +6,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 parts=${PARTS:-cases bench}; volumes=${VOLUMES:-ci cs browse host}; tiers=${TIERS:-1000}; repeats=${REPEATS:-5}; status=0
 mkdir -p results; : > results/results.jsonl
-scripts/environment.sh > results/environment.txt || exit 1
+scripts/environment.sh --declarations > results/environment.txt || exit 1
 cat results/environment.txt
 make -s test native || exit 1
 work=$(mktemp -d "${TMPDIR:-/tmp}/apfs-probe.XXXXXX") || exit 1

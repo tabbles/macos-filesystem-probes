@@ -34,6 +34,18 @@ if [ "${1:-}" = --declarations ]; then
   grep -nE 'fsgetpath|openbyid|clonefile' "$inc/sys/fsgetpath.h" "$inc/sys/clonefile.h" | sed "s|$inc/||"
   echo "== FSEvents.h"
   grep -nE 'kFSEventStream(Event|Create)Flag[A-Za-z]+ *=|^FSEvent[A-Za-z]+\(|kFSEventStreamEventIdSinceNow|kFSEventStreamEventExtended' "$fse"
+  echo "== FSEvents.h, the comments the recovery rules rely on"
+  python3 - "$fse" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+for name in ("kFSEventStreamEventFlagMustScanSubDirs", "kFSEventStreamEventFlagUserDropped", "kFSEventStreamEventFlagEventIdsWrapped",
+             "kFSEventStreamEventFlagHistoryDone", "kFSEventStreamEventFlagRootChanged", "FSEventStreamGetLatestEventId", "FSEventsGetCurrentEventId",
+             "FSEventsCopyUUIDForDevice", "FSEventsGetLastEventIdForDeviceBeforeTime", "FSEventStreamFlushAsync", "FSEventStreamFlushSync"):
+    at = re.search(r"^[^*\n]*\b" + name + r"\b\s*(=|\()", text, re.M)
+    start = text.rfind("/*", 0, at.start()) if at else -1
+    words = " ".join(re.sub(r"[*/]+", " ", text[start:text.find("*/", start)]).split()) if start >= 0 else "NOT FOUND"
+    print(f"{name}: {words}")
+PY
   echo "== man pages"
   for page in getattrlistbulk getattrlist renameatx_np setxattr flock fsgetpath; do
     path=$(man -w 2 "$page" 2>/dev/null || true)
