@@ -1,0 +1,52 @@
+name: native-probe
+
+on:
+  push:
+    branches: [main, research/apfs-local-probe]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apfs:
+    # Separate runners: the correctness cases never share a machine with the timings.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: cases-images, part: cases, volumes: "ci cs" }
+          - { name: cases-visible, part: cases, volumes: "browse host" }
+          - { name: bench-small, part: bench, tiers: "1000 10000" }
+          - { name: bench-100k, part: bench, tiers: "100000" }
+    name: ${{ matrix.name }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      PARTS: ${{ matrix.part }}
+      TIERS: ${{ matrix.tiers }}
+      VOLUMES: ${{ matrix.volumes }}
+      REPEATS: "5"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run
+        run: scripts/run.sh
+      - name: Census script on a synthetic folder
+        if: ${{ !cancelled() && matrix.name == 'cases-images' }}
+        run: tests/census_test.sh
+      - name: Summary
+        if: always()
+        run: if [ -f results/summary.md ]; then tee -a "$GITHUB_STEP_SUMMARY" < results/summary.md; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.name }}-${{ github.sha }}
+          path: results/
+          retention-days: 14
