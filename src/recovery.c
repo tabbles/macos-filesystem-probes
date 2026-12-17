@@ -127,9 +127,10 @@ void run_mutate(const char *root, const char *g) {
 // Changes made by another thread while the index scans or replays.
 static void *change(void *arg) {
     static const char *const dirs[] = { "d00", "d07", "d14", "d17", "d19" };
+    static int serial;                                       // names stay unique over all rounds of one process
     changer *c = arg; int t = openat(c->top, "tree", O_RDONLY | O_DIRECTORY); must(t >= 0, "tree");
     for (int i = 0; i < 40; i++) {
-        char a[64], b[64]; int k = c->made++;
+        char a[64], b[64]; int k = serial++; c->made++;
         snprintf(a, sizeof a, "%s/live-%d-%d", dirs[i % 5], getpid(), k); snprintf(b, sizeof b, "%s/moved-%d-%d", dirs[(i + 2) % 5], getpid(), k);
         make_file(t, a, "live");
         if (i % 4 == 1) put_tag(t, a, "during");

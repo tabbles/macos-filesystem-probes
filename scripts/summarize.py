@@ -37,6 +37,8 @@ for volume in sys.argv[2:]:
     have = {r["case"] for r in rows if r["volume"] == volume}
     offered = any(r["case"] == "C.history.available" and r["status"] == "observed" and r["volume"] == volume for r in rows)
     need = UNSEEN if volume.startswith("bench") else CASES + HISTORY * offered
+    if volume == "browse" and "host" in sys.argv[2:]:
+        need = need + ["C.replay.volume-replaced"]
     missing += [(volume, case) for case in need if case not in have]
     real = [r for r in rows if r["volume"] == volume and r["case"] == "C.fallback.full-scan" and not r["detail"]["injected"]]
     if not volume.startswith("bench") and not offered and not real:

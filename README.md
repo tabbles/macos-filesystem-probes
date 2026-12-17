@@ -22,6 +22,9 @@ scripts/environment.sh --declarations                 # SDK declarations the pro
 Run it as an ordinary user. It refuses to run as root and needs no extra permissions. Leave the
 machine idle during the benchmark. On Linux, `make test` runs the portable parser and model tests.
 
+A run fails if an assertion fails, and also if a required case did not run on a volume
+(`MISSING EVIDENCE` in `results/summary.md`).
+
 In CI, a push to `main` or `research/apfs-local-probe` runs the correctness cases and the benchmarks
 on four separate `macos-15` runners, unless it changes only Markdown. Once the workflow is on `main`,
 it can also be started by hand from the Actions page. Nothing runs anywhere but Darwin arm64. Each job keeps its
@@ -42,19 +45,29 @@ user folder and no other disk.
 |---|---|
 | `pass`, `fail` | An assertion. Any `fail` makes the run fail. |
 | `observed` | A measurement or behavior that is recorded, not asserted. |
-| `unsupported` | The system refused the operation. The `errno` is recorded. |
+| `unsupported` | The system refused the operation or does not offer it. The `errno` or the reason is recorded. |
 
 Exit code 3 from the probe is a harness error: the case could not be set up, so it says nothing
 about macOS. `ci` is a case-insensitive APFS image mounted hidden, `cs` a case-sensitive and `browse`
 a case-insensitive one mounted visibly, `host` the folder on the Mac's own volume, and `benchN` an
-image with N files. A detail marked `"model": true` is arithmetic or an injected condition, not a
-physical observation.
+image with N files. A detail marked `"model": true` is arithmetic. `"injected": true` or
+`"withheld": true` marks a condition the probe created itself: a flag, a missing history, a
+notification it ignored. Neither is an observation of macOS.
+
+`C.replay.history` says only whether event history could be used. Whether the index is right without
+it is a separate case, `C.fallback.full-scan`, and always asserted. `C.fallback.negative-control` gives the
+same comparison wrong indexes on purpose and passes when the comparison fails.
 
 | Cases | Source | Question |
 |---|---|---|
 | `A.*` | `src/identity.c` | What identifies a file, and does an action reach the intended one? |
+| `A.reference.*` | `src/reference.c` | Does volume UUID + file ID, without birth time, bind a write to the right file? |
 | `B.*` | `src/xattr.c` | Can two authors update one attribute safely? |
-| `C.*` | `src/events.c` | What do FSEvents report, and can an index catch up after a stop? |
+| `C.events.*` | `src/events.c` | What do FSEvents report? |
+| `C.replay.*`, `C.fallback.*`, `C.scan.*`, `C.catchup.replay` | `src/recovery.c` | Can an index catch up after a stop, with history or without? |
+| `C.former.*`, `C.recovery.*` | `src/resident.c` | Does a running index stay right, batch after batch? |
+| `C.unseen.*` | `src/resident.c` | What finds a deleted file that nobody reported and nobody knew about? |
+| `C.catchup.live`, `C.catchup.fallback` | `src/resident.c` | Can an index catch up without writing a marker file? |
 | `D.*` | `src/bulk.c` | What does `getattrlistbulk` return, and how fast? |
 | `E.*` | `src/bulk.c`, `src/model.c` | How are file IDs distributed, and what does storing them cost? |
 

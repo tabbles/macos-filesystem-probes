@@ -68,7 +68,7 @@ cases() {
     need detach $v; need attach $v
     run $v mutate reattached; run $v replay "$work/$v.state" remount; run $v remount-check "$work/$v.id"; run $v former after
   done
-  case " $volumes " in *" browse "*" host "*) run browse replay "$work/host.state" replaced;; esac
+  if [[ " $volumes " = *" browse "* && " $volumes " = *" host "* ]]; then run browse replay "$work/host.state" replaced; fi
   for v in $volumes; do [ $v = host ] || detach $v; done
 }
 bench() {
