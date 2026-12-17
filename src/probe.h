@@ -31,6 +31,7 @@ void run_identity(const char *root, bool insensitive);
 void run_remount(const char *root, const char *state, bool save);
 void run_xattr(const char *root);
 void run_events(const char *root);
+void run_former(const char *root, const char *stage);
 void run_fixture(const char *root);
 void run_checkpoint(const char *root, const char *state, bool race);
 void run_mutate(const char *root, const char *group);

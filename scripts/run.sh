@@ -1,10 +1,10 @@
 #!/bin/bash
 # Runs the cases on disposable APFS disk images. Only images created here are detached.
-#   PARTS="cases bench" TIERS="1000 10000" REPEATS=5 scripts/run.sh
+#   PARTS="cases bench" VOLUMES="ci cs browse host" TIERS="1000 10000" REPEATS=5 scripts/run.sh
 # Keep the machine idle during the bench part: everything here runs one step at a time.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
-parts=${PARTS:-cases bench}; tiers=${TIERS:-1000}; repeats=${REPEATS:-5}; status=0
+parts=${PARTS:-cases bench}; volumes=${VOLUMES:-ci cs browse host}; tiers=${TIERS:-1000}; repeats=${REPEATS:-5}; status=0
 mkdir -p results; : > results/results.jsonl
 scripts/environment.sh > results/environment.txt || exit 1
 cat results/environment.txt
@@ -43,15 +43,17 @@ need() { "$@" || { echo "harness setup failed: $*" >&2; exit 1; }; }
 
 cases() {
   local v group policy
-  need create ci APFS 2g
-  need create cs "Case-sensitive APFS" 2g
-  need create browse APFS 2g
-  need mkdir "$work/mnt-host"                           # a plain folder on this Mac's own volume
-  for v in ci cs browse host; do
-    [ $v = cs ] && policy=sensitive || policy=insensitive
+  for v in $volumes; do
+    policy=insensitive
     echo "== $v"
+    case $v in
+      ci|browse) need create $v APFS 2g;;
+      cs) policy=sensitive; need create cs "Case-sensitive APFS" 2g;;
+      host) need mkdir "$work/mnt-host";;               # a plain folder on this Mac's own volume
+      *) echo "unknown volume $v" >&2; exit 2;;
+    esac
     case $v in ci|cs) run $v identity $policy; run $v xattr; run $v matrix;; esac
-    run $v events; run $v fixture
+    run $v events; run $v former before; run $v fixture
     for group in none ordinary rename parent hardlink former-link burst revoke restore mmap; do
       run $v checkpoint "$work/$v.state"; run $v mutate $group; run $v replay "$work/$v.state" $group
     done
@@ -60,10 +62,10 @@ cases() {
     [ $v = host ] && continue
     run $v remount-save "$work/$v.id"; run $v checkpoint "$work/$v.state"; run $v mutate remount
     need detach $v; need attach $v
-    run $v mutate reattached; run $v replay "$work/$v.state" remount; run $v remount-check "$work/$v.id"
+    run $v mutate reattached; run $v replay "$work/$v.state" remount; run $v remount-check "$work/$v.id"; run $v former after
   done
-  run browse replay "$work/host.state" replaced
-  detach ci; detach cs; detach browse
+  case " $volumes " in *" browse "*" host "*) run browse replay "$work/host.state" replaced;; esac
+  for v in $volumes; do [ $v = host ] || detach $v; done
 }
 bench() {
   local n b mode r

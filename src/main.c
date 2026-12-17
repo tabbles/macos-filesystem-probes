@@ -94,7 +94,7 @@ uint64_t hash_bytes(uint64_t h, const void *data, size_t n) {
 static int usage(void) {
     fputs("usage: probe <volume-label> <command> <mounted-root> [args]\n"
           "  identity insensitive|sensitive   remount-save FILE   remount-check FILE\n"
-          "  xattr   events   matrix\n"
+          "  xattr   events   former before|after   matrix\n"
           "  fixture   checkpoint FILE [race]   mutate GROUP   replay FILE GROUP [late]\n"
           "  corpus FILES   churn   bench MODE CACHE   ids LABEL\n", stderr);
     return 2;
@@ -110,6 +110,7 @@ int main(int argc, char **argv) {
     else if (IS("remount-check") && a) run_remount(root, a, false);
     else if (IS("xattr")) run_xattr(root);
     else if (IS("events")) run_events(root);
+    else if (IS("former") && a) run_former(root, a);
     else if (IS("fixture")) run_fixture(root);
     else if (IS("checkpoint") && a) run_checkpoint(root, a, b != NULL);
     else if (IS("mutate") && a) run_mutate(root, a);

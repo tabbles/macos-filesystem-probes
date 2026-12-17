@@ -19,7 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: cases, part: cases, tiers: "0" }
+          - { name: cases-images, part: cases, volumes: "ci cs" }
+          - { name: cases-visible, part: cases, volumes: "browse host" }
           - { name: bench-small, part: bench, tiers: "1000 10000" }
           - { name: bench-100k, part: bench, tiers: "100000" }
     name: ${{ matrix.name }}
@@ -28,6 +29,7 @@ jobs:
     env:
       PARTS: ${{ matrix.part }}
       TIERS: ${{ matrix.tiers }}
+      VOLUMES: ${{ matrix.volumes }}
       REPEATS: "5"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

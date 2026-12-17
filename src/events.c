@@ -195,6 +195,7 @@ static void op_unlink_alias(int d) { must(unlinkat(d, "g2", 0) == 0, "unlink"); 
 static void op_delete(int d) { must(unlinkat(d, "g", 0) == 0, "unlink"); }
 static void op_second(int d) { make_file(d, "plain", "p"); }
 static void op_delete_second(int d) { must(unlinkat(d, "plain", 0) == 0, "unlink"); }
+static void op_replace(int d) { make_file(d, "v.tmp", "new"); must(renameat(d, "v.tmp", d, "v") == 0, "replace"); }
 static void op_save(int d) {
     make_file(d, "doc", "v1"); make_file(d, "doc.tmp", "v2");
     must(renameat(d, "doc.tmp", d, "doc") == 0, "save");
@@ -237,6 +238,53 @@ static void last_link(const char *root, int top) {
                how[variant], round, since(files, f0, last), since(files, f0, dname), since(dirs, d0, dname));
         unwatch(files); unwatch(dirs); close(d);
     }
+}
+
+// What is still reported for a file that has one name now but had two before? `stage` "before" also
+// prepares the files for stage "after", which runs when the volume has been detached and attached.
+static void former_files(int top, const char *stage, const char *kind) {
+    char n[32]; snprintf(n, sizeof n, "former-%s-%s", stage, kind);
+    int d = open_dir(top, n); static const char *const names[] = { "f", "v", "k" };
+    for (int i = 0; i < 3; i++) {
+        make_file(d, names[i], "x");
+        if (!strcmp(kind, "never")) continue;
+        must(linkat(d, names[i], d, "other", 0) == 0 && unlinkat(d, "other", 0) == 0, "former link");
+    }
+    close(d);
+}
+void run_former(const char *root, const char *stage) {
+    static const struct { const char *name, *path; void (*run)(int); } ops[] = {
+        { "write", "f", op_write }, { "chmod", "f", op_chmod }, { "xattr-set", "f", op_xattr }, { "rename", "f", op_rename },
+        { "delete", "g", op_delete }, { "replace-by-rename", "v", op_replace }, { "delete-with-folder", "", NULL },
+    };
+    int top = open(root, O_RDONLY | O_DIRECTORY); must(top >= 0, root);
+    static const char *const kinds[] = { "never", "former" };
+    if (!strcmp(stage, "before")) for (int k = 0; k < 2; k++) { former_files(top, "before", kinds[k]); former_files(top, "after", kinds[k]); }
+    watcher *w = watch(root, false, kFSEventStreamEventIdSinceNow, 0);
+    await_ready(w, top);
+    for (int k = 0; k < 2; k++) {
+        char dname[32]; snprintf(dname, sizeof dname, "former-%s-%s", stage, kinds[k]);
+        int d = open_dir(top, dname); uint64_t link, ext; struct stat st = look(d, "f");
+        must(extended(d, "f", &link, &ext), "link id");
+        report("A.hardlink.former-marker", "observed", "\"stage\":\"%s\",\"file\":\"%s\",\"links\":%d,\"linkid_equals_file_id\":%s",
+               stage, kinds[k], (int)st.st_nlink, link == st.st_ino ? "true" : "false");
+        for (size_t i = 0; i < sizeof ops / sizeof *ops; i++) {
+            settle(w, 500, 5000);
+            size_t from = w->n; char want[64];
+            snprintf(want, sizeof want, "%s%s%s", dname, *ops[i].path ? "/" : "", ops[i].path);
+            if (ops[i].run) ops[i].run(d);
+            else { must(unlinkat(d, "k", 0) == 0 && unlinkat(d, "v", 0) == 0 && unlinkat(top, dname, AT_REMOVEDIR) == 0, "remove folder"); }
+            bool seen = false;                               // stop at the event, or call it silent after the deadline
+            for (double end = now_ms() + 3000; !(seen = since(w, from, want) > 0) && now_ms() < end;) {
+                pthread_mutex_lock(&w->lock); nap(w, 50); pthread_mutex_unlock(&w->lock);
+            }
+            g_failures += k == 0 && !seen;                   // a file that never had two names is the control
+            report("C.events.former-link", k ? "observed" : seen ? "pass" : "fail", "\"stage\":\"%s\",\"file\":\"%s\",\"op\":\"%s\",\"reported\":%s",
+                   stage, kinds[k], ops[i].name, seen ? "true" : "false");
+        }
+        close(d);
+    }
+    unwatch(w); close(top);
 }
 
 void run_events(const char *root) {
@@ -308,7 +356,7 @@ void run_events(const char *root) {
 typedef struct {
     char path[160];
     uint64_t id, size, tag; uint32_t mode, links;
-    struct timespec birth, mtime, ctime; bool blind;
+    struct timespec birth, mtime, ctime; bool blind, suspect;
 } item;
 typedef struct { item *v; size_t n, cap; } inventory;
 typedef struct { long entries, dirs; } work;
@@ -327,6 +375,8 @@ static bool fill(const char *root, const char *rel, item *it, work *w) {
     if (S_ISREG(st.st_mode)) {
         uint8_t buf[256]; ssize_t n = getxattr(p, TAG_XATTR, buf, sizeof buf, 0, XATTR_NOFOLLOW);
         it->tag = n >= 0 ? hash_bytes(99, buf, (size_t)n) : errno == ENOATTR ? 0 : 1;
+        uint64_t link = 0, ext;                              // may have, or have had, another name
+        it->suspect = st.st_nlink > 1 || !extended(AT_FDCWD, p, &link, &ext) || link != st.st_ino;
     } else if (S_ISDIR(st.st_mode)) {
         int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         it->blind = fd < 0; if (fd >= 0) close(fd);
@@ -579,6 +629,8 @@ void run_replay(const char *root, const char *state, const char *group, bool lat
     recover_ms = now_ms() - t1; double t2 = now_ms();
     scan_into(root, "tree", &fresh, &all); sort(&fresh); double scan_ms = now_ms() - t2;
     long diff = differences(&base, &fresh, first, sizeof first);
+    inventory swept = {0};
+    if (admit == SCOPE_NONE) { swept.v = malloc(base.n * sizeof *base.v); must(swept.v, "copy"); swept.n = swept.cap = base.n; memcpy(swept.v, base.v, base.n * sizeof *base.v); }
     if (plain.v) {
         work ignore = {0};
         for (size_t i = 0; i < places; i++) {
@@ -588,15 +640,28 @@ void run_replay(const char *root, const char *state, const char *group, bool lat
         naive = differences(&plain, &fresh, ignored, sizeof ignored);
         path_local = differences(&local, &fresh, ignored, sizeof ignored);
     }
+    // Events plus a recheck of every entry that has, or had, another name.
+    long with_suspects = -1, suspects = 0; double suspect_ms = 0; work extra = {0};
+    if (swept.v) {
+        double s0 = now_ms();
+        for (size_t i = 0; i < swept.n; i++) if (swept.v[i].suspect) {
+            char p[160]; memcpy(p, swept.v[i].path, sizeof p); suspects++;
+            size_t n = swept.n; refresh(root, &swept, p, false, true, &extra);
+            if (swept.n < n) i = (size_t)-1, suspects = 0;   // entries moved: start again
+        }
+        suspect_ms = now_ms() - s0;
+        with_suspects = differences(&swept, &fresh, ignored, sizeof ignored);
+    }
     bool replaced = !strcmp(group, "replaced"), soft = late || !strcmp(group, "mmap") || !strcmp(group, "former-link");
     const char *id = replaced ? "C.replay.volume-replaced" : late ? "C.replay.negative-late-cursor" : "C.replay.recover";
 #define REPLAY "\"group\":\"%s\",\"history_uuid\":%s,\"admitted\":%s,\"history_done\":%s,\"events\":%zu,\"after_history_done\":%zu,\"drop_flags\":%u," \
     "\"places\":%zu,\"scope\":\"%s\",\"entries_read\":%ld,\"dirs_read\":%ld,\"replay_ms\":%.1f,\"reconcile_ms\":%.2f,\"full_entries\":%ld,\"full_dirs\":%ld," \
-    "\"full_ms\":%.2f,\"differences\":%ld,\"first_difference\":\"%s\",\"differences_path_local\":%ld,\"differences_naive\":%ld,\"caught_up_ms\":%.1f", \
+    "\"full_ms\":%.2f,\"differences\":%ld,\"first_difference\":\"%s\",\"differences_path_local\":%ld,\"differences_naive\":%ld,\"caught_up_ms\":%.1f," \
+    "\"differences_with_suspects\":%ld,\"suspects\":%ld,\"suspect_ms\":%.2f", \
     group, has ? "true" : "false", admit == SCOPE_NONE ? "true" : "false", done ? "true" : "false", events, live, flags, places, scopes[widest], \
-    inc.entries, inc.dirs, replay_ms, recover_ms, all.entries, all.dirs, scan_ms, diff, first, path_local, naive, caught_up_ms
+    inc.entries, inc.dirs, replay_ms, recover_ms, all.entries, all.dirs, scan_ms, diff, first, path_local, naive, caught_up_ms, with_suspects, suspects, suspect_ms
     if (!replaced && admit == SCOPE_FULL) report("C.replay.rescan-only", "unsupported", REPLAY);   // proves nothing about history
     else if (soft) report(id, "observed", REPLAY);
     else check(diff == 0 && (!replaced || admit == SCOPE_FULL), id, REPLAY);
-    free(t); free(base.v); free(plain.v); free(local.v); free(fresh.v);
+    free(t); free(base.v); free(plain.v); free(local.v); free(swept.v); free(fresh.v);
 }
